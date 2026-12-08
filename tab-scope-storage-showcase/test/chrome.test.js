@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -11,19 +11,74 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const chromePath = process.env.CHROME_PATH
   ?? (process.platform === 'linux' ? '/usr/bin/google-chrome' : undefined)
 
-const readValues = (page) => page.evaluate(() => ({
-  tabScope: document.querySelector('#tab-value').dataset.value,
-  session: document.querySelector('#session-value').dataset.value,
-}))
+const readValues = async (page) => {
+  const results = await page.$$eval('tbody output[data-storage]', (outputs) => outputs.map((output) => [
+    output.dataset.storage,
+    output.dataset.state,
+    output.textContent,
+  ]))
+  assert.deepEqual(results.filter(([, state]) => state === 'error'), [])
+  return Object.fromEntries(results.map(([storage, state, value]) => [storage, state === 'empty' ? null : value]))
+}
 
-test('Chrome 复制时隔离，刷新时保留，关闭后新开时清空', { timeout: 45000 }, async (t) => {
+const shared = (value = null) => ({
+  local: value,
+  indexedDB: value,
+  cache: value,
+  opfs: value,
+  sessionCookie: value,
+  persistentCookie: value,
+})
+
+const empty = {
+  memory: null,
+  history: null,
+  url: null,
+  window: null,
+  tabScope: null,
+  session: null,
+  ...shared(),
+}
+
+async function openExperiment(context, url) {
+  const page = await context.newPage()
+  await page.goto(url)
+  await page.waitForSelector('body[data-ready]')
+  return page
+}
+
+async function clickButton(page, id) {
+  await page.bringToFront()
+  await page.locator(`#${id}`).click()
+  await page.waitForSelector(`#${id}:enabled`)
+}
+
+async function writeSample(page, value) {
+  await page.locator('#sample').fill(value)
+  await clickButton(page, 'save')
+}
+
+async function startServer(t) {
   const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 } })
   t.after(() => server.close())
   await server.listen()
-  const url = server.resolvedUrls.local[0]
+  return server.resolvedUrls.local[0]
+}
 
-  const extension = await mkdtemp(join(tmpdir(), 'tab-scope-chrome-'))
-  t.after(() => rm(extension, { recursive: true, force: true }))
+test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源、隔离上下文和浏览器重启', { timeout: 60000 }, async (t) => {
+  const url = await startServer(t)
+  const fixture = await mkdtemp(join(tmpdir(), 'tab-scope-chrome-'))
+  const profile = join(fixture, 'profile')
+  const extension = join(fixture, 'extension')
+  let browser
+  t.after(async () => {
+    try {
+      if (browser?.connected) await browser.close()
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  })
+  await mkdir(extension)
   await writeFile(join(extension, 'manifest.json'), JSON.stringify({
     manifest_version: 3,
     name: 'Tab Scope 测试',
@@ -32,19 +87,18 @@ test('Chrome 复制时隔离，刷新时保留，关闭后新开时清空', { ti
   }))
   await writeFile(join(extension, 'driver.html'), '<title>Tab Scope 测试</title>')
 
-  const browser = await puppeteer.launch({
+  browser = await puppeteer.launch({
     ...(chromePath ? { executablePath: chromePath } : { channel: 'chrome' }),
     pipe: true,
     enableExtensions: true,
+    userDataDir: profile,
   })
-  t.after(() => browser.close())
   const { id: extensionId } = await browser.installExtension(extension)
   const driver = await browser.newPage()
   await driver.goto(`chrome-extension://${extensionId}/driver.html`)
 
-  const original = await browser.newPage()
-  await original.goto(url)
-  await original.waitForSelector('body[data-ready]')
+  const original = await openExperiment(browser, url)
+  assert.deepEqual(await readValues(original), empty)
   const source = fileURLToPath(new URL('../../tab-scope-storage/src/index.js', import.meta.url))
   const operations = await original.evaluate(async (source) => {
     const { openTabScopeStorage } = await import(source)
@@ -60,51 +114,95 @@ test('Chrome 复制时隔离，刷新时保留，关闭后新开时清空', { ti
   }, `/@fs${source}`)
   assert.deepEqual(operations, [[2, '__proto__', '普通键'], [1, null], 0, null, '保留'])
 
-  await original.locator('#sample').fill('原始标签')
-  await original.click('#save')
-  assert.deepEqual(await readValues(original), { tabScope: '原始标签', session: '原始标签' })
+  const first = '原始标签 🍪 &=%'
+  const second = '独立数据'
+  await writeSample(original, first)
+  assert.deepEqual(await readValues(original), Object.fromEntries(Object.keys(empty).map((key) => [key, first])))
+  const firstUrl = original.url()
+  assert.equal(new URL(firstUrl).search, '')
+  assert.ok(new URL(firstUrl).hash)
 
   const childTarget = browser.waitForTarget((target) =>
-    target.type() === 'page' && target.url() === url && target !== original.target())
+    target.type() === 'page' && target.url() === firstUrl && target !== original.target())
   await original.evaluate(() => { window.open(location.href) })
   const child = await (await childTarget).page()
   await child.waitForSelector('body[data-ready]')
-  assert.deepEqual(await readValues(child), { tabScope: '', session: '原始标签' })
+  assert.deepEqual(await readValues(child), { ...empty, ...shared(first), url: first, session: first })
   await child.close()
 
   const copyTarget = browser.waitForTarget((target) =>
-    target.type() === 'page' && target.url() === url && target !== original.target())
-  await driver.evaluate(async (url) => {
-    const [tab] = await chrome.tabs.query({ url })
+    target.type() === 'page' && target.url() === firstUrl && target !== original.target())
+  await driver.evaluate(async (sourceUrl) => {
+    const tab = (await chrome.tabs.query({})).find((tab) => tab.url === sourceUrl)
     await chrome.tabs.duplicate(tab.id)
-  }, url)
+  }, firstUrl)
   const copy = await (await copyTarget).page()
   await copy.waitForSelector('body[data-ready]')
-  assert.deepEqual(await readValues(copy), { tabScope: '', session: '原始标签' })
+  assert.deepEqual(await readValues(copy), { ...empty, ...shared(first), history: first, url: first, session: first })
 
-  await copy.locator('#sample').fill('独立数据')
-  await copy.click('#save')
+  await writeSample(copy, second)
+  await clickButton(original, 'read')
+  assert.deepEqual(await readValues(original), {
+    ...shared(second), memory: first, history: first, url: first, window: first, tabScope: first, session: first,
+  })
   await Promise.all([original.reload(), copy.reload()])
   await Promise.all([original, copy].map((page) => page.waitForSelector('body[data-ready]')))
-  assert.deepEqual(await readValues(original), { tabScope: '原始标签', session: '原始标签' })
-  assert.deepEqual(await readValues(copy), { tabScope: '独立数据', session: '独立数据' })
-  assert.equal(original.url(), url)
-  assert.equal(copy.url(), url)
+  assert.deepEqual(await readValues(original), {
+    ...empty, ...shared(second), history: first, url: first, window: first, tabScope: first, session: first,
+  })
+  assert.deepEqual(await readValues(copy), {
+    ...empty, ...shared(second), history: second, url: second, window: second, tabScope: second, session: second,
+  })
 
+  const copyUrl = copy.url()
   await copy.close()
   const restoredTarget = browser.waitForTarget((target) =>
-    target.type() === 'page' && target.url() === url && target !== original.target())
+    target.type() === 'page' && target.url() === copyUrl)
   await driver.evaluate(() => chrome.sessions.restore())
   const restored = await (await restoredTarget).page()
   await restored.waitForSelector('body[data-ready]')
-  assert.deepEqual(await readValues(restored), { tabScope: '', session: '独立数据' })
+  assert.deepEqual(await readValues(restored), {
+    ...empty, ...shared(second), history: second, url: second, session: second,
+  })
   await restored.close()
 
-  const reopened = await browser.newPage()
-  await reopened.goto(url)
-  await reopened.waitForSelector('body[data-ready]')
-  assert.deepEqual(await readValues(reopened), { tabScope: '', session: '' })
-  assert.deepEqual(await readValues(original), { tabScope: '原始标签', session: '原始标签' })
+  const reopened = await openExperiment(browser, url)
+  assert.deepEqual(await readValues(reopened), { ...empty, ...shared(second) })
+
+  const otherUrl = await startServer(t)
+  const otherOrigin = await openExperiment(browser, otherUrl)
+  assert.deepEqual(await readValues(otherOrigin), { ...empty, sessionCookie: second, persistentCookie: second })
+
+  const isolated = await browser.createBrowserContext()
+  const isolatedPage = await openExperiment(isolated, url)
+  assert.deepEqual(await readValues(isolatedPage), empty)
+  const linkedPage = await openExperiment(isolated, firstUrl)
+  assert.deepEqual(await readValues(linkedPage), { ...empty, url: first })
+  await isolated.close()
+
+  await clickButton(reopened, 'clear')
+  assert.deepEqual(await readValues(reopened), empty)
+  await clickButton(original, 'read')
+  assert.deepEqual(await readValues(original), {
+    ...empty, history: first, url: first, window: first, tabScope: first, session: first,
+  })
+  await clickButton(original, 'clear')
+  assert.deepEqual(await readValues(original), empty)
+  assert.equal(original.url(), url)
+  assert.equal(await original.evaluate(() => sessionStorage.getItem('native-test')), '保留')
+
+  await writeSample(original, second)
+  await browser.close()
+  const restarted = await puppeteer.launch({
+    ...(chromePath ? { executablePath: chromePath } : { channel: 'chrome' }),
+    userDataDir: profile,
+  })
+  try {
+    const freshPage = await openExperiment(restarted, url)
+    assert.deepEqual(await readValues(freshPage), { ...empty, ...shared(second), sessionCookie: null })
+  } finally {
+    await restarted.close()
+  }
 })
 
 test('演示的生产构建只包含库的核心入口', async () => {
