@@ -7,14 +7,14 @@
 ```js
 import { openTabScopeStorage } from 'tab-scope-storage'
 
-const storage = await openTabScopeStorage()
+const tabScopeStorage = await openTabScopeStorage()
 
-storage.setItem('name', '新玩家')
-storage.getItem('name')
-storage.length
-storage.key(0)
-storage.removeItem('name')
-storage.clear()
+tabScopeStorage.setItem('name', '新玩家')
+tabScopeStorage.getItem('name')
+tabScopeStorage.length
+tabScopeStorage.key(0)
+tabScopeStorage.removeItem('name')
+tabScopeStorage.clear()
 ```
 
 先异步认领作用域，之后的操作都是同步的。同一文档重复调用会得到同一个存储对象。键和值按字符串存取，缺失的键返回 `null`。对象可以用 JSON 编解码。需要 HTTPS 或 localhost 的安全上下文。Web Locks 不可用时，初始化会拒绝。
@@ -27,7 +27,7 @@ storage.clear()
 import { createPinia } from 'pinia'
 import { createTabScopePiniaPlugin } from 'tab-scope-storage/pinia'
 
-const pinia = createPinia().use(createTabScopePiniaPlugin(storage))
+const pinia = createPinia().use(createTabScopePiniaPlugin(tabScopeStorage))
 app.use(pinia)
 ```
 
@@ -45,7 +45,7 @@ const counter = createStore(persist(
     count: 0,
     increment: () => set((state) => ({ count: state.count + 1 })),
   }),
-  { name: 'counter', storage: createTabScopeZustandStorage(storage) },
+  { name: 'counter', storage: createTabScopeZustandStorage(tabScopeStorage) },
 ))
 ```
 

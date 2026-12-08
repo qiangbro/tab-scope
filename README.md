@@ -1,17 +1,40 @@
 # Tab Scope
 
-- [tab-scope-storage](./tab-scope-storage) 提供标签页存储、TypeScript 类型，以及 Pinia 和 Zustand 适配器。
-- [tab-scope-storage-showcase](./tab-scope-storage-showcase) 用同一条样本比较 12 项浏览器存储机制的作用域。
+## 快速上手
 
-## 启动演示
-
-演示使用浏览器默认控件和简单的表格样式。[index.html](./tab-scope-storage-showcase/index.html) 包含实验脚本，通过相对路径加载 Tab Scope 核心库。在仓库根目录启动静态服务器即可。
+[读写示例](./tab-scope-storage-quickstart/index.html) 是一个 HTML 文件，通过 `tabScopeStorage.setItem()` 和 `tabScopeStorage.getItem()` 读写。在仓库根目录启动静态服务器。
 
 ```sh
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-用 Chrome 打开 [标签页存储实验](http://127.0.0.1:8000/tab-scope-storage-showcase/)。写入样本后，从标签页的右键菜单选择「复制」。在复制页写入另一条样本，再回原页点「重新读取」。共享存储会显示新值，其余项仍显示原页的值。点「清空样本」会删除当前页能访问的各项实验样本，包括同源标签页共享的值。
+用 Chrome 打开 [快速上手](http://127.0.0.1:8000/tab-scope-storage-quickstart/)。输入内容后点「写入」，再点「读取」查看结果。也可以刷新同一标签页后再读取。
+
+## Showcase
+
+- [tab-scope-storage](./tab-scope-storage) 提供标签页存储、TypeScript 类型，以及 Pinia 和 Zustand 适配器。
+- [原生 Showcase](./tab-scope-storage-showcase) 用同一条样本比较 12 项浏览器存储机制的作用域。
+- [Pinia Showcase](./tab-scope-storage-showcase-pinia) 用 Vue `v-model` 绑定输入草稿，提交后由 Pinia 插件持久化 Tab Scope 样本。
+- [Zustand Showcase](./tab-scope-storage-showcase-zustand) 用 Zustand 的 `setState` 和 `subscribe` 同步输入草稿，提交后通过 `persist` 和 Tab Scope 适配器持久化样本。
+
+三个 Showcase 各自包含完整的 HTML、存储对比代码和 Chrome 测试。各工程通过各自的入口使用 `tab-scope-storage`，并为同源共享存储使用独立的样本键。
+
+## 原生 Showcase
+
+用同一个静态服务器在 Chrome 打开 [标签页存储实验](http://127.0.0.1:8000/tab-scope-storage-showcase/)。写入样本后，从标签页的右键菜单选择「复制」。在复制页写入另一条样本，再回原页点「重新读取」。共享存储会显示新值，其余项仍显示原页的值。点「清空样本」会删除当前页能访问的各项实验样本，包括同源标签页共享的值。
+
+## Pinia 和 Zustand Showcase
+
+两个工程各有独立的依赖、入口和构建产物，均提供与原生页相同的 12 项对比。
+
+在仓库根目录运行一次 `npm ci`。分别在终端启动需要的工程，再用 Chrome 打开各自打印的地址。
+
+| 工程 | 开发 | 构建 | 测试 |
+| --- | --- | --- | --- |
+| [Pinia](./tab-scope-storage-showcase-pinia) | `npm run dev:pinia` | `npm run build -w tab-scope-storage-showcase-pinia` | `npm test -w tab-scope-storage-showcase-pinia` |
+| [Zustand](./tab-scope-storage-showcase-zustand) | `npm run dev:zustand` | `npm run build -w tab-scope-storage-showcase-zustand` | `npm test -w tab-scope-storage-showcase-zustand` |
+
+构建产物位于各自工程下的 `dist/`，可用静态服务器访问。
 
 ## Chrome 对比结果
 
@@ -34,8 +57,8 @@ python3 -m http.server 8000 --bind 127.0.0.1
 
 ## 自动化验证
 
-自动化测试需要 Node.js 22.12+。运行 `npm ci` 后，`npm test` 会检查适配器、TypeScript 类型和生产构建，并用独立的 Chrome 实例访问静态服务器，验证上表及跨标签页改写、清空、换端口、隔离上下文和浏览器重启。测试默认查找 Chrome 的标准安装位置，也可以用 `CHROME_PATH` 指定可执行文件。
+自动化测试需要 Node.js 22.12+。运行 `npm ci` 后，`npm test` 会检查适配器、TypeScript 类型和生产构建。Chrome 测试会验证原生页的作用域对比，以及 Pinia 和 Zustand 页通过各自适配器写入、刷新恢复、复制隔离与清空。测试默认查找 Chrome 的标准安装位置，也可以用 `CHROME_PATH` 指定可执行文件。
 
-也可以用 `npm run dev` 启动 Vite，或用 `npm run build` 将打包产物输出到 `tab-scope-storage-showcase/dist/`。
+用 `npm run dev` 可以通过 Vite 启动原生页，`npm test -w tab-scope-storage-showcase` 可单独运行原生页测试。根目录的 `npm run build` 会构建三个 Showcase。
 
 [库的 API 与适配器用法](./tab-scope-storage/README.md)

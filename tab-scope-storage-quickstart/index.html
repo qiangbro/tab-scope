@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Tab Scope 快速上手</title>
+    <link rel="icon" href="data:,">
+  </head>
+  <body>
+    <h1>Tab Scope 快速上手</h1>
+    <label for="message">内容</label>
+    <input id="message">
+    <button id="write" type="button" disabled>写入</button>
+    <button id="read" type="button" disabled>读取</button>
+    <p><output for="message"></output></p>
+
+    <script type="module">
+      import { openTabScopeStorage } from '../tab-scope-storage/src/index.js'
+
+      const key = 'quickstart.message'
+      const input = document.querySelector('#message')
+      const output = document.querySelector('output')
+      const write = document.querySelector('#write')
+      const read = document.querySelector('#read')
+
+      try {
+        const tabScopeStorage = await openTabScopeStorage()
+
+        write.addEventListener('click', () => {
+          try {
+            tabScopeStorage.setItem(key, input.value)
+            output.value = '已写入'
+          } catch (error) {
+            output.value = error.message
+          }
+        })
+
+        read.addEventListener('click', () => {
+          output.value = tabScopeStorage.getItem(key) ?? '暂无内容'
+        })
+
+        write.disabled = read.disabled = false
+      } catch (error) {
+        output.value = error.message
+      }
+    </script>
+  </body>
+</html>

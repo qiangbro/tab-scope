@@ -1,10 +1,17 @@
 {
   "name": "tab-scope-workspace",
   "private": true,
-  "workspaces": ["tab-scope-storage", "tab-scope-storage-showcase"],
+  "workspaces": [
+    "tab-scope-storage",
+    "tab-scope-storage-showcase",
+    "tab-scope-storage-showcase-pinia",
+    "tab-scope-storage-showcase-zustand"
+  ],
   "scripts": {
     "dev": "npm run dev -w tab-scope-storage-showcase",
-    "build": "npm run build -w tab-scope-storage-showcase",
-    "test": "npm run test --workspaces"
+    "dev:pinia": "npm run dev -w tab-scope-storage-showcase-pinia",
+    "dev:zustand": "npm run dev -w tab-scope-storage-showcase-zustand",
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present"
   }
 }
