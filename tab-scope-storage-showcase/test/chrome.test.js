@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import puppeteer from 'puppeteer-core'
-import { build, createServer } from 'vite'
+import { build } from 'vite'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
+const showcasePath = '/tab-scope-storage-showcase/'
+const libraryPath = '/tab-scope-storage/src/index.js'
 const chromePath = process.env.CHROME_PATH
   ?? (process.platform === 'linux' ? '/usr/bin/google-chrome' : undefined)
 
@@ -59,10 +63,27 @@ async function writeSample(page, value) {
 }
 
 async function startServer(t) {
-  const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 } })
-  t.after(() => server.close())
-  await server.listen()
-  return server.resolvedUrls.local[0]
+  const [html, library] = await Promise.all([
+    readFile(join(root, 'index.html'), 'utf8'),
+    readFile(join(root, '..', libraryPath)),
+  ])
+  assert.doesNotMatch(html, /<script[^>]+\bsrc=|<link[^>]+\brel="stylesheet"/i)
+
+  const server = createServer((request, response) => {
+    if (request.url === showcasePath || request.url === `${showcasePath}index.html`) {
+      response.setHeader('Content-Type', 'text/html; charset=utf-8')
+      response.end(html)
+    } else if (request.url === libraryPath) {
+      response.setHeader('Content-Type', 'text/javascript; charset=utf-8')
+      response.end(library)
+    } else {
+      response.writeHead(404).end()
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  return `http://127.0.0.1:${server.address().port}${showcasePath}`
 }
 
 test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源、隔离上下文和浏览器重启', { timeout: 60000 }, async (t) => {
@@ -99,7 +120,6 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
 
   const original = await openExperiment(browser, url)
   assert.deepEqual(await readValues(original), empty)
-  const source = fileURLToPath(new URL('../../tab-scope-storage/src/index.js', import.meta.url))
   const operations = await original.evaluate(async (source) => {
     const { openTabScopeStorage } = await import(source)
     const storage = await openTabScopeStorage()
@@ -111,7 +131,7 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
     const afterRemove = [storage.length, storage.getItem('remove-me')]
     storage.clear()
     return [before, afterRemove, storage.length, storage.key(0), sessionStorage.getItem('native-test')]
-  }, `/@fs${source}`)
+  }, libraryPath)
   assert.deepEqual(operations, [[2, '__proto__', '普通键'], [1, null], 0, null, '保留'])
 
   const first = '原始标签 🍪 &=%'

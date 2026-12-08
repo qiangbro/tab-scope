@@ -5,8 +5,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>标签页存储实验</title>
     <link rel="icon" href="data:,">
-    <link rel="stylesheet" href="/style.css">
-    <script type="module" src="/main.js"></script>
+    <style>
+      table { border-collapse: collapse; }
+
+      th, td {
+        padding: .25rem .5rem;
+        border-bottom: 1px solid #ddd;
+        text-align: left;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+      }
+    </style>
   </head>
   <body>
     <main>
@@ -43,5 +52,197 @@
 
       <p>写入样本后，复制或刷新标签页，也可以<a href="./" target="_blank" rel="noopener">打开新对照页</a>。回到原页点「重新读取」对比结果。</p>
     </main>
+
+    <script type="module">
+      import { openTabScopeStorage } from '../tab-scope-storage/src/index.js'
+
+      const key = 'showcase.sample'
+      const namespace = 'tab-scope-storage-showcase'
+      const urlPrefix = `#${key}=`
+      const windowPrefix = `${namespace}:`
+      const cacheKey = `/__${namespace}/sample`
+
+      let memory = null
+      let database
+
+      function webStorage(open) {
+        return {
+          async read() {
+            return (await open()).getItem(key)
+          },
+          async write(value) {
+            const storage = await open()
+            if (value === null) storage.removeItem(key)
+            else storage.setItem(key, value)
+          },
+        }
+      }
+
+      function cookie(name, maxAge = '') {
+        const prefix = `${namespace}-${name}=`
+
+        function read() {
+          const entry = document.cookie.split(';').map((part) => part.trim())
+            .find((part) => part.startsWith(prefix))
+          return entry === undefined ? null : decodeURIComponent(entry.slice(prefix.length))
+        }
+
+        return {
+          read,
+          write(value) {
+            const expires = value === null ? '; Max-Age=0' : maxAge
+            document.cookie = `${prefix}${encodeURIComponent(value ?? '')}; Path=/; SameSite=Lax${expires}`
+            if (read() !== value) throw new Error('浏览器拒绝了 Cookie 写入。')
+          },
+        }
+      }
+
+      function openDatabase() {
+        return database ??= new Promise((resolve, reject) => {
+          const request = indexedDB.open(namespace, 1)
+          request.onupgradeneeded = () => request.result.createObjectStore('samples')
+          request.onsuccess = () => {
+            const connection = request.result
+            connection.onversionchange = () => {
+              connection.close()
+              database = undefined
+            }
+            resolve(connection)
+          }
+          request.onerror = () => reject(request.error)
+        })
+      }
+
+      async function runTransaction(mode, operate) {
+        const connection = await openDatabase()
+        return new Promise((resolve, reject) => {
+          const transaction = connection.transaction('samples', mode)
+          const request = operate(transaction.objectStore('samples'))
+          transaction.oncomplete = () => resolve(request.result ?? null)
+          transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB 事务已中止。'))
+        })
+      }
+
+      async function readFile() {
+        const directory = await navigator.storage.getDirectory()
+        try {
+          const handle = await directory.getFileHandle(namespace)
+          return (await handle.getFile()).text()
+        } catch (error) {
+          if (error.name === 'NotFoundError') return null
+          throw error
+        }
+      }
+
+      async function writeFile(value) {
+        const directory = await navigator.storage.getDirectory()
+        if (value === null) {
+          try {
+            await directory.removeEntry(namespace)
+          } catch (error) {
+            if (error.name !== 'NotFoundError') throw error
+          }
+          return
+        }
+
+        const handle = await directory.getFileHandle(namespace, { create: true })
+        const stream = await handle.createWritable()
+        await stream.write(value)
+        await stream.close()
+      }
+
+      const storages = {
+        memory: {
+          read: () => memory,
+          write(value) { memory = value },
+        },
+        history: {
+          read: () => history.state?.[key] ?? null,
+          write(value) {
+            const state = { ...history.state }
+            if (value === null) delete state[key]
+            else state[key] = value
+            history.replaceState(state, '')
+          },
+        },
+        url: {
+          read: () => location.hash.startsWith(urlPrefix)
+            ? decodeURIComponent(location.hash.slice(urlPrefix.length))
+            : null,
+          write(value) {
+            const url = new URL(location.href)
+            if (value !== null) url.hash = urlPrefix + encodeURIComponent(value)
+            else if (url.hash.startsWith(urlPrefix)) url.hash = ''
+            history.replaceState(history.state, '', url)
+          },
+        },
+        window: {
+          read: () => window.name.startsWith(windowPrefix) ? window.name.slice(windowPrefix.length) : null,
+          write(value) {
+            if (value !== null) window.name = windowPrefix + value
+            else if (window.name.startsWith(windowPrefix)) window.name = ''
+          },
+        },
+        tabScope: webStorage(openTabScopeStorage),
+        session: webStorage(() => sessionStorage),
+        local: webStorage(() => localStorage),
+        indexedDB: {
+          read: () => runTransaction('readonly', (store) => store.get(key)),
+          write: (value) => runTransaction('readwrite', (store) =>
+            value === null ? store.delete(key) : store.put(value, key)),
+        },
+        cache: {
+          async read() {
+            const cache = await caches.open(namespace)
+            return (await cache.match(cacheKey))?.text() ?? null
+          },
+          async write(value) {
+            const cache = await caches.open(namespace)
+            if (value === null) await cache.delete(cacheKey)
+            else await cache.put(cacheKey, new Response(value))
+          },
+        },
+        opfs: { read: readFile, write: writeFile },
+        sessionCookie: cookie('session'),
+        persistentCookie: cookie('persistent', '; Max-Age=2592000'),
+      }
+
+      const form = document.querySelector('#storage-form')
+      const controls = form.querySelector('fieldset')
+      const input = form.querySelector('#sample')
+      const outputs = [...document.querySelectorAll('output[data-storage]')]
+
+      async function updateValues(change) {
+        controls.disabled = true
+        await Promise.all(outputs.map(async (output) => {
+          const storage = storages[output.dataset.storage]
+          try {
+            if (change !== undefined) await storage.write(change)
+            const value = await storage.read()
+            output.textContent = value ?? '空'
+            output.dataset.state = value === null ? 'empty' : 'value'
+          } catch (error) {
+            output.textContent = error.message || '存储操作失败'
+            output.dataset.state = 'error'
+          }
+        }))
+        controls.disabled = false
+      }
+
+      form.addEventListener('submit', (event) => {
+        event.preventDefault()
+        updateValues(input.value)
+      })
+
+      document.querySelector('#clear').addEventListener('click', () => {
+        input.value = ''
+        updateValues(null)
+      })
+
+      document.querySelector('#read').addEventListener('click', () => updateValues())
+
+      await updateValues()
+      document.body.dataset.ready = ''
+    </script>
   </body>
 </html>

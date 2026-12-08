@@ -5,14 +5,13 @@
 
 ## 启动演示
 
-需要 Node.js 22.12+ 和 Chrome。在仓库根目录启动演示。
+演示使用浏览器默认控件和简单的表格样式。[index.html](./tab-scope-storage-showcase/index.html) 包含实验脚本，通过相对路径加载 Tab Scope 核心库。在仓库根目录启动静态服务器即可。
 
 ```sh
-npm ci
-npm run dev
+python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-用 Chrome 打开终端显示的本地地址。写入样本后，从标签页的右键菜单选择「复制」。在复制页写入另一条样本，再回原页点「重新读取」。共享存储会显示新值，其余项仍显示原页的值。点「清空样本」会删除当前页能访问的各项实验样本，包括同源标签页共享的值。
+用 Chrome 打开 [标签页存储实验](http://127.0.0.1:8000/tab-scope-storage-showcase/)。写入样本后，从标签页的右键菜单选择「复制」。在复制页写入另一条样本，再回原页点「重新读取」。共享存储会显示新值，其余项仍显示原页的值。点「清空样本」会删除当前页能访问的各项实验样本，包括同源标签页共享的值。
 
 ## Chrome 对比结果
 
@@ -35,6 +34,8 @@ npm run dev
 
 ## 自动化验证
 
-`npm test` 会检查适配器、TypeScript 类型和生产构建，并用独立的 Chrome 实例验证上表及跨标签页改写、清空、换端口、隔离上下文和浏览器重启。测试默认查找 Chrome 的标准安装位置，也可以用 `CHROME_PATH` 指定可执行文件。`npm run build` 输出到 `tab-scope-storage-showcase/dist/`。
+自动化测试需要 Node.js 22.12+。运行 `npm ci` 后，`npm test` 会检查适配器、TypeScript 类型和生产构建，并用独立的 Chrome 实例访问静态服务器，验证上表及跨标签页改写、清空、换端口、隔离上下文和浏览器重启。测试默认查找 Chrome 的标准安装位置，也可以用 `CHROME_PATH` 指定可执行文件。
+
+也可以用 `npm run dev` 启动 Vite，或用 `npm run build` 将打包产物输出到 `tab-scope-storage-showcase/dist/`。
 
 [库的 API 与适配器用法](./tab-scope-storage/README.md)
