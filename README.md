@@ -15,9 +15,9 @@ python3 -m http.server 8000 --bind 127.0.0.1
 - [tab-scope-storage](./tab-scope-storage) 提供标签页存储、TypeScript 类型，以及 Pinia 和 Zustand 适配器。
 - [原生 Showcase](./tab-scope-storage-showcase) 用同一条样本比较 12 项浏览器存储机制的作用域。
 - [Pinia Showcase](./tab-scope-storage-showcase-pinia) 用 Vue `v-model` 绑定输入草稿，提交后由 Pinia 插件持久化 Tab Scope 样本。
-- [Zustand Showcase](./tab-scope-storage-showcase-zustand) 用 Zustand 的 `setState` 和 `subscribe` 同步输入草稿，提交后通过 `persist` 和 Tab Scope 适配器持久化样本。
+- [Zustand Showcase](./tab-scope-storage-showcase-zustand) 用 React 受控输入和 Zustand 的 `useStore` 同步草稿，提交后通过 `persist` 和 Tab Scope 适配器持久化样本。
 
-三个 Showcase 各自包含完整的 HTML、存储对比代码和 Chrome 测试。各工程通过各自的入口使用 `tab-scope-storage`，并为同源共享存储使用独立的样本键。
+三个 Showcase 各自包含页面、存储对比代码和 Chrome 测试。各工程通过各自的入口使用 `tab-scope-storage`，并为同源共享存储使用独立的样本键。
 
 ## 原生 Showcase
 

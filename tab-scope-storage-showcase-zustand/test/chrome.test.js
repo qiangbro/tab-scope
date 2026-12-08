@@ -45,7 +45,7 @@ const empty = {
 async function openExperiment(context, url) {
   const page = await context.newPage()
   await page.goto(url)
-  await page.waitForSelector('body[data-ready]')
+  await page.waitForSelector('main[data-ready]')
   return page
 }
 
@@ -102,7 +102,7 @@ async function duplicateTab(browser, driver, original) {
     await chrome.tabs.duplicate(tab.id)
   }, url)
   const copy = await (await target).page()
-  await copy.waitForSelector('body[data-ready]')
+  await copy.waitForSelector('main[data-ready]')
   return copy
 }
 
@@ -115,6 +115,8 @@ test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { 
   })
   const outputs = [result].flat().flatMap(({ output }) => output)
   const moduleIds = outputs.flatMap((chunk) => Object.keys(chunk.modules ?? {}))
+  assert.ok(moduleIds.some((id) => id.endsWith('/react-dom/client.js')))
+  assert.ok(moduleIds.some((id) => id.endsWith('/zustand/esm/react.mjs')))
   assert.ok(moduleIds.some((id) => id.endsWith('/tab-scope-storage/src/zustand.js')))
   assert.deepEqual(moduleIds.filter((id) =>
     id.includes('/tab-scope-storage-showcase/') ||
@@ -163,7 +165,7 @@ test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { 
   assert.deepEqual(await readValues(copy), { ...empty, ...shared(first), history: first, url: first, session: first })
   await writeSample(copy, second)
   await original.reload()
-  await original.waitForSelector('body[data-ready]')
+  await original.waitForSelector('main[data-ready]')
   assert.deepEqual(await readValues(original), {
     ...empty, ...shared(second), history: first, url: first, window: first, tabScope: first, session: first,
   })
@@ -173,7 +175,7 @@ test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { 
   assert.equal(await original.$eval('#sample', (input) => input.value), '')
   assert.deepEqual(await readValues(original), empty)
   await original.reload()
-  await original.waitForSelector('body[data-ready]')
+  await original.waitForSelector('main[data-ready]')
   assert.deepEqual(await readValues(original), empty)
   await clickButton(copy, 'read')
   assert.deepEqual(await readValues(copy), {
