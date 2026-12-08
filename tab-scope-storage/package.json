@@ -1,0 +1,44 @@
+{
+  "name": "tab-scope-storage",
+  "version": "0.1.0",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "src"
+  ],
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.js"
+    },
+    "./pinia": {
+      "types": "./src/pinia.d.ts",
+      "default": "./src/pinia.js"
+    },
+    "./zustand": {
+      "types": "./src/zustand.d.ts",
+      "default": "./src/zustand.js"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/adapters.test.js && tsc --noEmit --strict --module NodeNext --target ES2022 test/types.mts"
+  },
+  "peerDependencies": {
+    "pinia": "^2.0.0 || ^3.0.0 || ^4.0.0",
+    "zustand": "^4.0.0 || ^5.0.0"
+  },
+  "peerDependenciesMeta": {
+    "pinia": {
+      "optional": true
+    },
+    "zustand": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "pinia": "^3.0.4",
+    "typescript": "~5.9.3",
+    "vue": "^3.5.47",
+    "zustand": "^5.1.0"
+  }
+}

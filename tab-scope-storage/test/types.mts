@@ -1,0 +1,23 @@
+import { createPinia } from 'pinia'
+import { persist } from 'zustand/middleware'
+import { createStore } from 'zustand/vanilla'
+import { openTabScopeStorage, type TabScopeStorage } from 'tab-scope-storage'
+import { createTabScopePiniaPlugin } from 'tab-scope-storage/pinia'
+import { createTabScopeZustandStorage } from 'tab-scope-storage/zustand'
+
+const storage: TabScopeStorage = await openTabScopeStorage()
+const length: number = storage.length
+const key: string | null = storage.key(length)
+if (key !== null) {
+  const value: string | null = storage.getItem(key)
+  storage.setItem(key, value ?? '')
+  storage.removeItem(key)
+}
+storage.clear()
+
+createPinia().use(createTabScopePiniaPlugin(storage))
+type Counter = { count: number }
+createStore<Counter>()(persist(() => ({ count: 0 }), {
+  name: 'counter',
+  storage: createTabScopeZustandStorage<Counter>(storage),
+}))

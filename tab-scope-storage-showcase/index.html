@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f1e8">
+    <title>标签页存储实验</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/style.css">
+    <script type="module" src="/main.js"></script>
+  </head>
+  <body>
+    <main>
+      <header class="page-heading">
+        <p class="package-name">tab-scope-storage</p>
+        <h1>标签页存储实验</h1>
+        <p>写入同一条数据，再对比 Chrome 复制标签页时，两种存储各自保留了什么。</p>
+      </header>
+
+      <form id="storage-form">
+        <label for="sample">测试内容</label>
+        <div class="form-controls">
+          <input id="sample" placeholder="来自原标签页" required maxlength="80" disabled>
+          <button id="save" type="submit" disabled>写入两种存储</button>
+          <button id="clear" type="button" disabled>清空</button>
+        </div>
+      </form>
+
+      <section class="storage-grid" aria-label="当前标签页的存储值" aria-live="polite">
+        <article class="scope-card">
+          <h2>Tab Scope</h2>
+          <p>复制标签页时从空白开始</p>
+          <output id="tab-value">等待初始化</output>
+        </article>
+        <article class="session-card">
+          <h2>sessionStorage</h2>
+          <p>复制标签页时带入原数据</p>
+          <output id="session-value">等待初始化</output>
+        </article>
+      </section>
+      <p id="error" role="alert" hidden></p>
+
+      <section class="steps" aria-labelledby="steps-title">
+        <h2 id="steps-title">在 Chrome 中验证</h2>
+        <ol>
+          <li><strong>复制标签页</strong><span>写入内容后右键点击当前标签，选择「复制」。新页的 Tab Scope 为空，原页仍保留两份数据。</span></li>
+          <li><strong>刷新页面</strong><span>在任一标签页写入内容后刷新，两份数据都应保留。</span></li>
+          <li><strong>关闭后重新打开</strong><span>关闭标签页，再在新标签页访问同一地址。两种存储都应为空。</span></li>
+        </ol>
+      </section>
+    </main>
+  </body>
+</html>

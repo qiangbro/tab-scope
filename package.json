@@ -1,0 +1,10 @@
+{
+  "name": "tab-scope-workspace",
+  "private": true,
+  "workspaces": ["tab-scope-storage", "tab-scope-storage-showcase"],
+  "scripts": {
+    "dev": "npm run dev -w tab-scope-storage-showcase",
+    "build": "npm run build -w tab-scope-storage-showcase",
+    "test": "npm run test --workspaces"
+  }
+}
