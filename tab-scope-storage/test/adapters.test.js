@@ -7,18 +7,25 @@ import { createStore } from 'zustand/vanilla'
 import { createTabScopePiniaPlugin } from 'tab-scope-storage/pinia'
 import { createTabScopeZustandStorage } from 'tab-scope-storage/zustand'
 
+/** 创建内存存储，作为适配器测试的可控后端。 */
 function memoryStorage() {
   const values = new Map()
   return {
+    /** 从内存中读取指定键，键不存在时返回 null。 */
     getItem: (key) => values.get(key) ?? null,
+    /** 在内存中写入指定键值。 */
     setItem: (key, value) => values.set(key, value),
+    /** 从内存中删除指定键。 */
     removeItem: (key) => values.delete(key),
   }
 }
 
+// 验证 Pinia 写入后立刻创建新实例也能恢复状态。
 test('Pinia 立即持久化并在新实例中恢复状态', () => {
   const storage = memoryStorage()
+  // 为 Pinia 测试计数器提供初始状态。
   const useCounter = defineStore('counter', { state: () => ({ count: 0 }) })
+  /** 安装 Pinia 持久化插件，并实例化测试计数器。 */
   function newCounter() {
     const pinia = createPinia().use(createTabScopePiniaPlugin(storage))
     createSSRApp({}).use(pinia)
@@ -32,8 +39,11 @@ test('Pinia 立即持久化并在新实例中恢复状态', () => {
   assert.equal(newCounter().count, 8)
 })
 
+// 验证 Zustand 新实例能恢复持久化状态，且清空后回到初始状态。
 test('Zustand 的 persist 恢复状态并支持清除', () => {
   const storage = createTabScopeZustandStorage(memoryStorage())
+  /** 使用同一内存适配器创建独立的 Zustand 计数器。 */
+  // 提供 Zustand 测试计数器的初始状态。
   const newCounter = () => createStore(persist(() => ({ count: 0 }), {
     name: 'counter',
     storage,

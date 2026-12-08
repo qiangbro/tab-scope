@@ -4,6 +4,7 @@ import { useStore } from 'zustand'
 import { createStore } from 'zustand/vanilla'
 import { compareStorages } from './storages.js'
 
+// 为表单草稿提供空字符串初始值。
 const draftStore = createStore(() => '')
 
 const rows = [
@@ -21,11 +22,13 @@ const rows = [
   ['persistentCookie', '持久 Cookie', '主机和路径 · 30 天'],
 ]
 
+/** 渲染 Zustand 草稿输入及各存储作用域的对比表。 */
 function App() {
   const draft = useStore(draftStore)
   const [results, setResults] = useState(null)
   const [busy, setBusy] = useState(true)
 
+  // 调用存储对比逻辑，在操作期间禁用按钮，并更新表格结果。
   const updateValues = useCallback(async (change) => {
     setBusy(true)
     try {
@@ -35,15 +38,18 @@ function App() {
     }
   }, [])
 
+  // 在页面挂载时加载各项存储的初始值。
   useEffect(() => {
     updateValues()
   }, [updateValues])
 
+  /** 提交输入草稿，将同一份样本写到各项存储。 */
   function submitSample(event) {
     event.preventDefault()
     return updateValues(draft)
   }
 
+  /** 清空输入草稿以及各项存储中的样本。 */
   function clearSample() {
     draftStore.setState('', true)
     return updateValues(null)
@@ -58,12 +64,18 @@ function App() {
           <input
             id="sample"
             value={draft}
-            onChange={(event) => draftStore.setState(event.target.value, true)}
+            onChange={
+              // 把用户输入同步到 Zustand 草稿。
+              (event) => draftStore.setState(event.target.value, true)
+            }
             required
             maxLength={80}
           />{' '}
           <button id="save" type="submit">写入全部</button>{' '}
-          <button id="read" type="button" onClick={() => updateValues()}>重新读取</button>{' '}
+          <button id="read" type="button" onClick={
+            // 点击时重新读取各项存储。
+            () => updateValues()
+          }>重新读取</button>{' '}
           <button id="clear" type="button" onClick={clearSample}>清空样本</button>
         </fieldset>
       </form>
@@ -73,13 +85,16 @@ function App() {
           <tr><th scope="col">存储</th><th scope="col">作用域</th><th scope="col">当前值</th></tr>
         </thead>
         <tbody>
-          {rows.map(([id, label, scope]) => (
-            <tr key={id}>
-              <th scope="row">{label}</th>
-              <td>{scope}</td>
-              <td><output data-storage={id} data-state={results?.[id].state}>{results?.[id].text}</output></td>
-            </tr>
-          ))}
+          {
+            // 根据存储标识渲染一行名称、作用域和当前结果。
+            rows.map(([id, label, scope]) => (
+              <tr key={id}>
+                <th scope="row">{label}</th>
+                <td>{scope}</td>
+                <td><output data-storage={id} data-state={results?.[id].state}>{results?.[id].text}</output></td>
+              </tr>
+            ))
+          }
         </tbody>
       </table>
 

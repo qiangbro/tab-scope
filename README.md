@@ -10,6 +10,20 @@ python3 -m http.server 8000 --bind 127.0.0.1
 
 用 Chrome 打开 [快速上手](http://127.0.0.1:8000/tab-scope-storage-quickstart/)。输入内容后点「写入」，再点「读取」查看结果。也可以刷新同一标签页后再读取。
 
+## 核心原理
+
+Tab Scope 用 `sessionStorage` 保存数据和作用域 ID，并为每个 ID 申请一把同源独占锁。即使两个标签页拿到同一个 ID，只有取得同名锁的文档才能沿用这份记录。
+
+```js
+const restoredHistory = type === 'back_forward' && !browser.navigation?.activation?.from
+const record = restoredHistory ? null : readRecord(storage.getItem(recordKey))
+if (record && await claim(locks, record.id, type === 'reload')) {
+  return createStorage(storage, record.id, record.entries)
+}
+```
+
+原页还在持锁时，带着副本打开的新页会使用新 ID。刷新时，旧文档释放锁，新文档接过同一把锁，便能读取原来的数据。Chrome 重建导航历史时，库会先判断是否要跳过旧记录。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
+
 ## Showcase
 
 - [tab-scope-storage](./tab-scope-storage) 提供标签页存储、TypeScript 类型，以及 Pinia 和 Zustand 适配器。

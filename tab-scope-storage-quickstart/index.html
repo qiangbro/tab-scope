@@ -26,6 +26,7 @@
       try {
         const tabScopeStorage = await openTabScopeStorage()
 
+        // 点击写入按钮时，用固定的实验键保存输入框内容。
         write.addEventListener('click', () => {
           try {
             tabScopeStorage.setItem(key, input.value)
@@ -35,6 +36,7 @@
           }
         })
 
+        // 点击读取按钮时，读取同一个键并把结果显示到页面。
         read.addEventListener('click', () => {
           output.value = tabScopeStorage.getItem(key) ?? '暂无内容'
         })

@@ -1,6 +1,6 @@
 # tab-scope-storage
 
-基于 Web Locks 的标签页存储。Chrome 复制标签页时，新的作用域为空。刷新沿用原作用域。关闭后打开同一地址或用 Chrome 恢复已关闭的标签页，都会建立新作用域。
+基于 Web Locks 的标签页存储。Chrome 复制标签页时，新的作用域为空。刷新后接过旧锁时，沿用原作用域。关闭后打开同一地址或用 Chrome 恢复已关闭的标签页，都会建立新作用域。
 
 ## 基本用法
 
@@ -17,9 +17,90 @@ tabScopeStorage.removeItem('name')
 tabScopeStorage.clear()
 ```
 
-先异步认领作用域，之后的操作都是同步的。同一文档重复调用会得到同一个存储对象。键和值按字符串存取，缺失的键返回 `null`。对象可以用 JSON 编解码。需要 HTTPS 或 localhost 的安全上下文。Web Locks 不可用时，初始化会拒绝。
+先异步认领作用域，之后的操作都是同步的。初始化成功后，同一文档重复调用会得到同一个存储对象。键和值按字符串存取，缺失的键返回 `null`。对象可以用 JSON 编解码。需要 HTTPS 或 localhost 的安全上下文。
 
-数据保存在一个独立的 `sessionStorage` 记录里。Chrome 可能克隆底层记录，库会在对应用开放 API 前丢弃副本。文档卸载时浏览器释放锁。普通刷新会短暂等待旧锁释放，Chrome 重建导航历史时也会检查是否来自同源页面。应用代码无需读写 URL。
+## 核心原理
+
+`sessionStorage` 保存一条 `{ id, entries }` 记录，键是 `tab-scope-storage:v1`。`id` 标识作用域，`entries` 保存键值。两个同源文档如果都尝试沿用同一个 ID，就会竞争同一把独占锁 `tab-scope-storage:v1:<id>`。Tab Scope 只在当前文档取得这把锁后才沿用旧记录。
+
+### 选择作用域
+
+当 Chrome 复制标签页或恢复已关闭的标签页并重建历史时，导航类型是 `back_forward`，而 `navigation.activation.from` 为空。此时跳过旧记录，即使旧锁已释放也会建立空作用域。以下是[初始化源码](./src/index.js)。
+
+```js
+/**
+ * 根据导航类型尝试认领旧记录，或生成新的 ID 并写入空记录。
+ * @returns {Promise<import('./index.js').TabScopeStorage>} 当前文档可用的存储实例。
+ */
+async function open() {
+  const browser = globalThis.window
+  const locks = browser?.navigator.locks
+  if (!locks) throw new Error('Tab Scope 需要支持 Web Locks 的安全上下文（HTTPS 或 localhost）。')
+
+  const storage = browser.sessionStorage
+  const type = browser.performance.getEntriesByType('navigation')[0]?.type
+  // Chrome 复制和恢复已关闭的标签页时会重建历史，却没有同源的上一条导航。
+  const restoredHistory = type === 'back_forward' && !browser.navigation?.activation?.from
+  const record = restoredHistory ? null : readRecord(storage.getItem(recordKey))
+  if (record && await claim(locks, record.id, type === 'reload')) {
+    return createStorage(storage, record.id, record.entries)
+  }
+
+  const id = browser.crypto.randomUUID()
+  if (!await claim(locks, id)) throw new Error('无法认领新的 Tab Scope。')
+  storage.setItem(recordKey, JSON.stringify({ id, entries: [] }))
+  return createStorage(storage, id, new Map())
+}
+```
+
+### Web Locks 如何认领作用域
+
+假设原页已经认领 ID `abc`，并持有独占锁 `tab-scope-storage:v1:abc`。
+
+- **同源新页带入副本。** 通过带 opener 的 `window.open()` 打开的新页可能复制到 `abc` 和它的数据。新页用 `ifAvailable: true` 请求同名锁。原页仍持有它，所以锁回调收到 `null`。新页生成自己的 ID，并在自己的 `sessionStorage` 写入空记录。原页继续持有 `abc`。
+- **原页刷新。** 新文档从 `sessionStorage` 读到同一个 `abc`。它最多等 350 毫秒，让旧文档卸载并释放锁。拿到锁后，新文档沿用 `abc` 和原来的数据。超时则改用新 ID。
+
+`claim()` 的外层 Promise 通过 `resolve(lock !== null)` 告诉初始化流程是否拿到了锁。取得锁时，锁回调另返回一个始终挂起的 Promise，浏览器因此持续持锁，直到文档卸载。详见 [Web Locks 的请求选项和回调](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)。
+
+```js
+/**
+ * 申请作用域对应的独占锁。刷新时允许等旧文档释放锁，最多等待 350 毫秒。
+ * @param {LockManager} locks 当前页面的 Web Locks 管理器。
+ * @param {string} id 准备认领的作用域 ID。
+ * @param {boolean} [reloading=false] 当前导航是否为刷新。
+ * @returns {Promise<boolean>} 取得锁时为 true。锁不可用或等待超时时为 false。
+ */
+function claim(locks, id, reloading = false) {
+  const options = reloading ? { signal: AbortSignal.timeout(350) } : { ifAvailable: true }
+  // 启动锁请求，并将认领结果交给初始化流程。
+  return new Promise((resolve, reject) => {
+    // 通知调用方是否取锁，并在成功后继续持锁。
+    locks.request(`${recordKey}:${id}`, options, (lock) => {
+      resolve(lock !== null)
+      // 保持 Promise 挂起，锁由浏览器在文档卸载时释放。
+      if (lock) return new Promise(() => {})
+    }).catch((error) => {
+      // 将刷新超时视为认领失败，其余错误传给调用方。
+      if (reloading && error === options.signal.reason) resolve(false)
+      else reject(error)
+    })
+  })
+}
+```
+
+认领成功后，`getItem()` 从内存中的 `Map` 同步读取。修改时先将更新后的记录写回 `sessionStorage`，写入成功后再替换内存数据。作用域识别和恢复在初始化时完成，应用只需调用存储 API。
+
+## 异常情况
+
+| 情况 | 行为 |
+| --- | --- |
+| 旧记录损坏，例如 JSON 无法解析 | 忽略旧记录，在当前标签页写入新的空作用域。 |
+| 旧锁无法立即取得，或刷新时等待旧锁超过 350 毫秒 | 创建空作用域，并用新记录替换当前标签页的旧记录。刷新会等到超时才切换。 |
+| Web Locks 不可用、`sessionStorage` 访问被拒绝、锁请求报错或无法认领新锁 | `openTabScopeStorage()` 返回的 Promise 会拒绝。 |
+| 初始化时无法写入新记录，例如存储配额已满 | 初始化抛出对应的写入错误。 |
+| 初始化成功后写入失败，例如存储配额已满 | `setItem()`、`removeItem()` 或 `clear()` 会同步抛错。内存值保留最近一次成功写入的状态。 |
+
+用 `try/catch` 捕获 `await openTabScopeStorage()` 和后续写入操作的错误。同一文档内会复用首次初始化的结果，包括失败。解除浏览器限制后，刷新页面即可重新初始化。
 
 ## Pinia
 

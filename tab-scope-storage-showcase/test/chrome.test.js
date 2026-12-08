@@ -15,16 +15,22 @@ const libraryPath = '/tab-scope-storage/src/index.js'
 const chromePath = process.env.CHROME_PATH
   ?? (process.platform === 'linux' ? '/usr/bin/google-chrome' : undefined)
 
+/** 读取页面表格中的 12 项存储值，并在有存储报错时让测试失败。 */
 const readValues = async (page) => {
+  // 在浏览器上下文中读取各输出元素的值和状态。
+  // 提取单项存储的标识、状态和显示文本。
   const results = await page.$$eval('tbody output[data-storage]', (outputs) => outputs.map((output) => [
     output.dataset.storage,
     output.dataset.state,
     output.textContent,
   ]))
+  // 找出报告错误的存储项。
   assert.deepEqual(results.filter(([, state]) => state === 'error'), [])
+  // 把显示为空的行转换为 null，方便与期望值比较。
   return Object.fromEntries(results.map(([storage, state, value]) => [storage, state === 'empty' ? null : value]))
 }
 
+/** 生成一组同源共享存储和 Cookie 的期望值。 */
 const shared = (value = null) => ({
   local: value,
   indexedDB: value,
@@ -44,6 +50,7 @@ const empty = {
   ...shared(),
 }
 
+/** 打开实验页面，并等待各存储项初始化完成。 */
 async function openExperiment(context, url) {
   const page = await context.newPage()
   await page.goto(url)
@@ -51,18 +58,22 @@ async function openExperiment(context, url) {
   return page
 }
 
+/** 将目标标签页切到前台，点击按钮并等待操作完成。 */
 async function clickButton(page, id) {
   await page.bringToFront()
   await page.locator(`#${id}`).click()
   await page.waitForSelector(`#${id}:enabled`)
 }
 
+/** 填写样本，再点击按钮将样本写入各项存储。 */
 async function writeSample(page, value) {
   await page.locator('#sample').fill(value)
   await clickButton(page, 'save')
 }
 
+/** 启动临时 HTTP 服务，提供本次测试使用的页面和脚本。 */
 async function serveFiles(t, files) {
+  // 按请求路径返回对应的测试资源。
   const server = createServer((request, response) => {
     const file = files.get(request.url)
     if (file === undefined) {
@@ -75,10 +86,13 @@ async function serveFiles(t, files) {
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
+  // 在测试结束时等待临时 HTTP 服务关闭。
+  // 在服务器关闭完成后通知测试框架。
   t.after(() => new Promise((resolve) => server.close(resolve)))
   return `http://127.0.0.1:${server.address().port}`
 }
 
+/** 读取原生演示 HTML 和核心模块，作为静态文件启动测试。 */
 async function startServer(t) {
   const [html, library] = await Promise.all([
     readFile(join(root, 'index.html'), 'utf8'),
@@ -93,6 +107,7 @@ async function startServer(t) {
   return origin + showcasePath
 }
 
+/** 安装用于控制 Chrome 标签页的测试扩展，并打开扩展页面。 */
 async function openDriver(browser, extension) {
   await mkdir(extension)
   await writeFile(join(extension, 'manifest.json'), JSON.stringify({
@@ -109,11 +124,15 @@ async function openDriver(browser, extension) {
   return driver
 }
 
+/** 用 Chrome 的复制标签页功能创建副本，并等待副本初始化。 */
 async function duplicateTab(browser, driver, original) {
   const url = original.url()
+  // 在浏览器中定位刚复制的实验标签页。
   const target = browser.waitForTarget((target) =>
     target.type() === 'page' && target.url() === url && target !== original.target())
+  // 在扩展页面按 URL 查找原标签页并执行复制。
   await driver.evaluate(async (sourceUrl) => {
+    // 从标签页列表找出用于复制的原页。
     const tab = (await chrome.tabs.query({})).find((tab) => tab.url === sourceUrl)
     await chrome.tabs.duplicate(tab.id)
   }, url)
@@ -122,11 +141,13 @@ async function duplicateTab(browser, driver, original) {
   return copy
 }
 
+// 验证 Chrome 不同导航和浏览器上下文下的存储作用域。
 test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源、隔离上下文和浏览器重启', { timeout: 60000 }, async (t) => {
   const url = await startServer(t)
   const fixture = await mkdtemp(join(tmpdir(), 'tab-scope-chrome-'))
   const profile = join(fixture, 'profile')
   let browser
+  // 关闭测试浏览器并删除扩展与专用用户资料。
   t.after(async () => {
     try {
       if (browser?.connected) await browser.close()
@@ -144,6 +165,7 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
 
   const original = await openExperiment(browser, url)
   assert.deepEqual(await readValues(original), empty)
+  // 在原页验证核心 API，同时检查原生 sessionStorage 中的其他键。
   const operations = await original.evaluate(async (source) => {
     const { openTabScopeStorage } = await import(source)
     const storage = await openTabScopeStorage()
@@ -161,13 +183,16 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   const first = '原始标签 🍪 &=%'
   const second = '独立数据'
   await writeSample(original, first)
+  // 为所有存储项生成写入样本后的期望值。
   assert.deepEqual(await readValues(original), Object.fromEntries(Object.keys(empty).map((key) => [key, first])))
   const firstUrl = original.url()
   assert.equal(new URL(firstUrl).search, '')
   assert.ok(new URL(firstUrl).hash)
 
+  // 等待原页通过 opener 打开的同地址页面。
   const childTarget = browser.waitForTarget((target) =>
     target.type() === 'page' && target.url() === firstUrl && target !== original.target())
+  // 通过原页打开保留 opener 的新标签页。
   await original.evaluate(() => { window.open(location.href) })
   const child = await (await childTarget).page()
   await child.waitForSelector('body[data-ready]')
@@ -183,6 +208,7 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
     ...shared(second), memory: first, history: first, url: first, window: first, tabScope: first, session: first,
   })
   await Promise.all([original.reload(), copy.reload()])
+  // 等待原页和复制页都完成刷新后的初始化。
   await Promise.all([original, copy].map((page) => page.waitForSelector('body[data-ready]')))
   assert.deepEqual(await readValues(original), {
     ...empty, ...shared(second), history: first, url: first, window: first, tabScope: first, session: first,
@@ -193,8 +219,10 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
 
   const copyUrl = copy.url()
   await copy.close()
+  // 定位 Chrome 恢复后的实验标签页。
   const restoredTarget = browser.waitForTarget((target) =>
     target.type() === 'page' && target.url() === copyUrl)
+  // 恢复最近一次关闭的标签页。
   await driver.evaluate(() => chrome.sessions.restore())
   const restored = await (await restoredTarget).page()
   await restored.waitForSelector('body[data-ready]')
@@ -226,6 +254,7 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   await clickButton(original, 'clear')
   assert.deepEqual(await readValues(original), empty)
   assert.equal(original.url(), url)
+  // 读取原生 sessionStorage 中用于验证的独立键。
   assert.equal(await original.evaluate(() => sessionStorage.getItem('native-test')), '保留')
 
   await writeSample(original, second)
@@ -242,11 +271,17 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   }
 })
 
+// 检查原生演示的生产构建只引入核心库。
 test('演示的生产构建只包含库的核心入口', async () => {
   const result = await build({ root, logLevel: 'silent', build: { write: false } })
+  // 汇总所有构建产物。
   const outputs = [result].flat().flatMap(({ output }) => output)
+  // 从构建块中收集实际包含的模块路径。
   const moduleIds = outputs.flatMap((chunk) => Object.keys(chunk.modules ?? {}))
+  // 确认构建产物包含核心入口。
   assert.ok(moduleIds.some((id) => id.endsWith('/tab-scope-storage/src/index.js')))
+  // 确认构建产物不包含 Pinia 或 Zustand 适配器。
   assert.ok(moduleIds.every((id) => !/\/tab-scope-storage\/src\/(pinia|zustand)\.js$/.test(id)))
+  // 找出误被打包的其他 Showcase 模块。
   assert.deepEqual(moduleIds.filter((id) => /\/tab-scope-storage-showcase-(pinia|zustand)\//.test(id)), [])
 })

@@ -13,16 +13,22 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const chromePath = process.env.CHROME_PATH
   ?? (process.platform === 'linux' ? '/usr/bin/google-chrome' : undefined)
 
+/** 读取页面表格中的 12 项存储值，并在有存储报错时让测试失败。 */
 const readValues = async (page) => {
+  // 在浏览器上下文中读取各输出元素的值和状态。
+  // 提取单项存储的标识、状态和显示文本。
   const results = await page.$$eval('tbody output[data-storage]', (outputs) => outputs.map((output) => [
     output.dataset.storage,
     output.dataset.state,
     output.textContent,
   ]))
+  // 找出报告错误的存储项。
   assert.deepEqual(results.filter(([, state]) => state === 'error'), [])
+  // 把显示为空的行转换为 null，方便与期望值比较。
   return Object.fromEntries(results.map(([storage, state, value]) => [storage, state === 'empty' ? null : value]))
 }
 
+/** 生成一组同源共享存储和 Cookie 的期望值。 */
 const shared = (value = null) => ({
   local: value,
   indexedDB: value,
@@ -42,6 +48,7 @@ const empty = {
   ...shared(),
 }
 
+/** 打开实验页面，并等待各存储项初始化完成。 */
 async function openExperiment(context, url) {
   const page = await context.newPage()
   await page.goto(url)
@@ -49,18 +56,22 @@ async function openExperiment(context, url) {
   return page
 }
 
+/** 将目标标签页切到前台，点击按钮并等待操作完成。 */
 async function clickButton(page, id) {
   await page.bringToFront()
   await page.locator(`#${id}`).click()
   await page.waitForSelector(`#${id}:enabled`)
 }
 
+/** 填写样本，再点击按钮将样本写入各项存储。 */
 async function writeSample(page, value) {
   await page.locator('#sample').fill(value)
   await clickButton(page, 'save')
 }
 
+/** 启动临时 HTTP 服务，提供本次测试使用的页面和脚本。 */
 async function serveFiles(t, files) {
+  // 按请求路径返回对应的测试资源。
   const server = createServer((request, response) => {
     const file = files.get(request.url)
     if (file === undefined) {
@@ -73,10 +84,13 @@ async function serveFiles(t, files) {
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
+  // 在测试结束时等待临时 HTTP 服务关闭。
+  // 在服务器关闭完成后通知测试框架。
   t.after(() => new Promise((resolve) => server.close(resolve)))
   return `http://127.0.0.1:${server.address().port}`
 }
 
+/** 安装用于控制 Chrome 标签页的测试扩展，并打开扩展页面。 */
 async function openDriver(browser, extension) {
   await mkdir(extension)
   await writeFile(join(extension, 'manifest.json'), JSON.stringify({
@@ -93,11 +107,15 @@ async function openDriver(browser, extension) {
   return driver
 }
 
+/** 用 Chrome 的复制标签页功能创建副本，并等待副本初始化。 */
 async function duplicateTab(browser, driver, original) {
   const url = original.url()
+  // 在浏览器中定位刚复制的实验标签页。
   const target = browser.waitForTarget((target) =>
     target.type() === 'page' && target.url() === url && target !== original.target())
+  // 在扩展页面按 URL 查找原标签页并执行复制。
   await driver.evaluate(async (sourceUrl) => {
+    // 从标签页列表找出用于复制的原页。
     const tab = (await chrome.tabs.query({})).find((tab) => tab.url === sourceUrl)
     await chrome.tabs.duplicate(tab.id)
   }, url)
@@ -106,6 +124,7 @@ async function duplicateTab(browser, driver, original) {
   return copy
 }
 
+// 验证 React 草稿绑定和 Zustand 适配器的持久化、复制与清空。
 test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { timeout: 45000 }, async (t) => {
   const result = await build({
     root,
@@ -113,20 +132,28 @@ test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { 
     base: './',
     build: { write: false },
   })
+  // 汇总所有构建产物。
   const outputs = [result].flat().flatMap(({ output }) => output)
+  // 从构建块中收集实际包含的模块路径。
   const moduleIds = outputs.flatMap((chunk) => Object.keys(chunk.modules ?? {}))
+  // 确认构建产物包含 React DOM 客户端。
   assert.ok(moduleIds.some((id) => id.endsWith('/react-dom/client.js')))
+  // 确认构建产物包含 Zustand 的 React 绑定。
   assert.ok(moduleIds.some((id) => id.endsWith('/zustand/esm/react.mjs')))
+  // 确认构建产物包含 Zustand 存储适配器。
   assert.ok(moduleIds.some((id) => id.endsWith('/tab-scope-storage/src/zustand.js')))
+  // 找出误被打包的其他 Showcase 或 Pinia 适配器。
   assert.deepEqual(moduleIds.filter((id) =>
     id.includes('/tab-scope-storage-showcase/') ||
     id.includes('/tab-scope-storage-showcase-pinia/') ||
     id.endsWith('/tab-scope-storage/src/pinia.js')), [])
 
+  // 建立用于 HTTP 测试服务的文件路径和内容映射。
   const files = new Map(outputs.map((file) => [`/${file.fileName}`, file.code ?? file.source]))
   const origin = await serveFiles(t, files)
   const fixture = await mkdtemp(join(tmpdir(), 'tab-scope-adapter-'))
   let browser
+  // 清理测试浏览器和临时扩展目录。
   t.after(async () => {
     try {
       if (browser?.connected) await browser.close()
@@ -148,12 +175,15 @@ test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { 
   const second = 'Zustand 复制页'
   await original.locator('#sample').fill(first)
   await clickButton(original, 'read')
+  // 读取输入框当前内容，以检查重新读取操作是否保留草稿。
   assert.equal(await original.$eval('#sample', (input) => input.value), first)
   assert.deepEqual(await readValues(original), empty)
   await original.focus('#sample')
   await original.keyboard.press('Enter')
   await original.waitForSelector('#save:enabled')
+  // 为所有存储项生成写入样本后的期望值。
   assert.deepEqual(await readValues(original), Object.fromEntries(Object.keys(empty).map((key) => [key, first])))
+  // 从底层作用域记录中取出 Zustand 适配器的原始数据。
   const stored = await original.evaluate((key) => {
     const record = JSON.parse(sessionStorage.getItem('tab-scope-storage:v1'))
     return new Map(record.entries).get(key)
@@ -172,6 +202,7 @@ test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { 
   await original.bringToFront()
   await original.locator('#sample').fill('未提交的草稿')
   await clickButton(original, 'clear')
+  // 读取输入框当前内容，以检查清空操作是否重置草稿。
   assert.equal(await original.$eval('#sample', (input) => input.value), '')
   assert.deepEqual(await readValues(original), empty)
   await original.reload()

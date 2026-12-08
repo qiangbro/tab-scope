@@ -17,6 +17,7 @@ storage.clear()
 
 createPinia().use(createTabScopePiniaPlugin(storage))
 type Counter = { count: number }
+// 创建类型为 Counter 的测试初始状态。
 createStore<Counter>()(persist(() => ({ count: 0 }), {
   name: 'counter',
   storage: createTabScopeZustandStorage<Counter>(storage),
