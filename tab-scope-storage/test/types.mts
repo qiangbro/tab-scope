@@ -6,6 +6,8 @@ import { createTabScopePiniaPlugin } from 'tab-scope-storage/pinia'
 import { createTabScopeZustandStorage } from 'tab-scope-storage/zustand'
 
 const storage: TabScopeStorage = await openTabScopeStorage()
+const namespaced: TabScopeStorage = await openTabScopeStorage({ namespace: 'game' })
+namespaced.setItem('name', '新玩家')
 const length: number = storage.length
 const key: string | null = storage.key(length)
 if (key !== null) {

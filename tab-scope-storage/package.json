@@ -44,7 +44,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/adapters.test.js && tsc --noEmit --strict --module NodeNext --target ES2022 test/types.mts"
+    "test": "node --test test/core.test.js test/adapters.test.js && tsc --noEmit --strict --module NodeNext --target ES2022 test/types.mts"
   },
   "peerDependencies": {
     "pinia": "^2.0.0 || ^3.0.0 || ^4.0.0",

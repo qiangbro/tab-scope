@@ -1,3 +1,8 @@
+export interface TabScopeStorageOptions {
+  /** 命名空间名称。不同命名空间的数据互相隔离，各自保存在独立的 sessionStorage 记录中。 */
+  namespace?: string
+}
+
 export interface TabScopeStorage {
   /** 当前作用域的键数量。 */
   readonly length: number
@@ -13,5 +18,5 @@ export interface TabScopeStorage {
   clear(): void
 }
 
-/** 认领当前文档的标签页存储，同一文档内的调用共享一次初始化。 */
-export function openTabScopeStorage(): Promise<TabScopeStorage>
+/** 认领当前文档指定命名空间的标签页存储；同一文档内同一命名空间共享一次初始化。 */
+export function openTabScopeStorage(options?: TabScopeStorageOptions): Promise<TabScopeStorage>
