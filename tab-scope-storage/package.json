@@ -21,6 +21,9 @@
     "url": "https://github.com/qiangbro/tab-scope/issues"
   },
   "homepage": "https://github.com/qiangbro/tab-scope#readme",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "sideEffects": false,
   "files": [
