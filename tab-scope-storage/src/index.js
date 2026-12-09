@@ -10,7 +10,7 @@ export function openTabScopeStorage() {
 }
 
 /**
- * 根据导航类型尝试认领旧记录，或生成新的 ID 并写入空记录。
+ * 尝试认领旧记录，取锁失败时生成新的 ID 并写入空记录。
  * @returns {Promise<import('./index.js').TabScopeStorage>} 当前文档可用的存储实例。
  */
 async function open() {
@@ -20,10 +20,10 @@ async function open() {
 
   const storage = browser.sessionStorage
   const type = browser.performance.getEntriesByType('navigation')[0]?.type
-  // Chrome 复制和恢复已关闭的标签页时会重建历史，却没有同源的上一条导航。
-  const restoredHistory = type === 'back_forward' && !browser.navigation?.activation?.from
-  const record = restoredHistory ? null : readRecord(storage.getItem(recordKey))
-  if (record && await claim(locks, record.id, type === 'reload')) {
+  // 刷新、历史往返和恢复已关闭的标签页，旧文档都可能稍后才释放锁。
+  const waitsForRelease = type === 'reload' || type === 'back_forward'
+  const record = readRecord(storage.getItem(recordKey))
+  if (record && await claim(locks, record.id, waitsForRelease)) {
     return createStorage(storage, record.id, record.entries)
   }
 
@@ -52,14 +52,14 @@ function readRecord(raw) {
 }
 
 /**
- * 申请作用域对应的独占锁。刷新时允许等旧文档释放锁，最多等待 350 毫秒。
+ * 申请作用域对应的独占锁。允许等旧文档释放锁，最多等待 350 毫秒。
  * @param {LockManager} locks 当前页面的 Web Locks 管理器。
  * @param {string} id 准备认领的作用域 ID。
- * @param {boolean} [reloading=false] 当前导航是否为刷新。
+ * @param {boolean} [waitsForRelease=false] 旧文档是否可能尚未释放锁。
  * @returns {Promise<boolean>} 取得锁时为 true。锁不可用或等待超时时为 false。
  */
-function claim(locks, id, reloading = false) {
-  const options = reloading ? { signal: AbortSignal.timeout(350) } : { ifAvailable: true }
+function claim(locks, id, waitsForRelease = false) {
+  const options = waitsForRelease ? { signal: AbortSignal.timeout(350) } : { ifAvailable: true }
   // 启动锁请求，并将认领结果交给初始化流程。
   return new Promise((resolve, reject) => {
     // 通知调用方是否取锁，并在成功后继续持锁。
@@ -68,8 +68,8 @@ function claim(locks, id, reloading = false) {
       // 保持 Promise 挂起，锁由浏览器在文档卸载时释放。
       if (lock) return new Promise(() => {})
     }).catch((error) => {
-      // 将刷新超时视为认领失败，其余错误传给调用方。
-      if (reloading && error === options.signal.reason) resolve(false)
+      // 将等待超时视为认领失败，其余错误传给调用方。
+      if (waitsForRelease && error === options.signal.reason) resolve(false)
       else reject(error)
     })
   })

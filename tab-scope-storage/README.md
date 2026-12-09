@@ -1,6 +1,6 @@
 # tab-scope-storage
 
-基于 Web Locks 的标签页存储。Chrome 复制标签页时，新的作用域为空。刷新后接过旧锁时，沿用原作用域。关闭后打开同一地址或用 Chrome 恢复已关闭的标签页，都会建立新作用域。
+基于 Web Locks 的标签页存储。Chrome 复制标签页时，新的作用域为空。刷新或恢复已关闭的标签页后接过旧锁时，沿用原作用域。关闭后打开同一地址则建立新作用域。
 
 ## 基本用法
 
@@ -25,11 +25,11 @@ tabScopeStorage.clear()
 
 ### 选择作用域
 
-当 Chrome 复制标签页或恢复已关闭的标签页并重建历史时，导航类型是 `back_forward`，而 `navigation.activation.from` 为空。此时跳过旧记录，即使旧锁已释放也会建立空作用域。以下是[初始化源码](./src/index.js)。
+记录能否沿用，只取决于当前文档能否取得旧记录 ID 对应的独占锁。复制标签页时原文档仍在持锁，新文档取不到锁，改用新 ID；恢复已关闭的标签页时原文档已随标签页关闭释放锁，新文档拿到锁后沿用原 ID 和原来的数据。刷新、历史往返和恢复时，旧文档都可能稍后才释放锁，取锁允许等最多 350 毫秒。以下是[初始化源码](./src/index.js)。
 
 ```js
 /**
- * 根据导航类型尝试认领旧记录，或生成新的 ID 并写入空记录。
+ * 尝试认领旧记录，取锁失败时生成新的 ID 并写入空记录。
  * @returns {Promise<import('./index.js').TabScopeStorage>} 当前文档可用的存储实例。
  */
 async function open() {
@@ -39,10 +39,10 @@ async function open() {
 
   const storage = browser.sessionStorage
   const type = browser.performance.getEntriesByType('navigation')[0]?.type
-  // Chrome 复制和恢复已关闭的标签页时会重建历史，却没有同源的上一条导航。
-  const restoredHistory = type === 'back_forward' && !browser.navigation?.activation?.from
-  const record = restoredHistory ? null : readRecord(storage.getItem(recordKey))
-  if (record && await claim(locks, record.id, type === 'reload')) {
+  // 刷新、历史往返和恢复已关闭的标签页，旧文档都可能稍后才释放锁。
+  const waitsForRelease = type === 'reload' || type === 'back_forward'
+  const record = readRecord(storage.getItem(recordKey))
+  if (record && await claim(locks, record.id, waitsForRelease)) {
     return createStorage(storage, record.id, record.entries)
   }
 
@@ -58,20 +58,21 @@ async function open() {
 假设原页已经认领 ID `abc`，并持有独占锁 `tab-scope-storage:v1:abc`。
 
 - **同源新页带入副本。** 通过带 opener 的 `window.open()` 打开的新页可能复制到 `abc` 和它的数据。新页用 `ifAvailable: true` 请求同名锁。原页仍持有它，所以锁回调收到 `null`。新页生成自己的 ID，并在自己的 `sessionStorage` 写入空记录。原页继续持有 `abc`。
-- **原页刷新。** 新文档从 `sessionStorage` 读到同一个 `abc`。它最多等 350 毫秒，让旧文档卸载并释放锁。拿到锁后，新文档沿用 `abc` 和原来的数据。超时则改用新 ID。
+- **原页刷新或历史往返。** 新文档从 `sessionStorage` 读到同一个 `abc`。它最多等 350 毫秒，让旧文档卸载并释放锁。拿到锁后，新文档沿用 `abc` 和原来的数据。超时则改用新 ID。
+- **Chrome 恢复已关闭的标签页。** 原文档随标签页关闭而销毁，锁已释放。新文档读到 Chrome 恢复的同一份记录，取得锁后沿用 `abc` 和原来的数据，与 `sessionStorage` 的表现一致。若此时副本已抢先拿到锁，新文档取锁失败，改为建立空作用域。
 
 `claim()` 的外层 Promise 通过 `resolve(lock !== null)` 告诉初始化流程是否拿到了锁。取得锁时，锁回调另返回一个始终挂起的 Promise，浏览器因此持续持锁，直到文档卸载。详见 [Web Locks 的请求选项和回调](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)。
 
 ```js
 /**
- * 申请作用域对应的独占锁。刷新时允许等旧文档释放锁，最多等待 350 毫秒。
+ * 申请作用域对应的独占锁。允许等旧文档释放锁，最多等待 350 毫秒。
  * @param {LockManager} locks 当前页面的 Web Locks 管理器。
  * @param {string} id 准备认领的作用域 ID。
- * @param {boolean} [reloading=false] 当前导航是否为刷新。
+ * @param {boolean} [waitsForRelease=false] 旧文档是否可能尚未释放锁。
  * @returns {Promise<boolean>} 取得锁时为 true。锁不可用或等待超时时为 false。
  */
-function claim(locks, id, reloading = false) {
-  const options = reloading ? { signal: AbortSignal.timeout(350) } : { ifAvailable: true }
+function claim(locks, id, waitsForRelease = false) {
+  const options = waitsForRelease ? { signal: AbortSignal.timeout(350) } : { ifAvailable: true }
   // 启动锁请求，并将认领结果交给初始化流程。
   return new Promise((resolve, reject) => {
     // 通知调用方是否取锁，并在成功后继续持锁。
@@ -80,8 +81,8 @@ function claim(locks, id, reloading = false) {
       // 保持 Promise 挂起，锁由浏览器在文档卸载时释放。
       if (lock) return new Promise(() => {})
     }).catch((error) => {
-      // 将刷新超时视为认领失败，其余错误传给调用方。
-      if (reloading && error === options.signal.reason) resolve(false)
+      // 将等待超时视为认领失败，其余错误传给调用方。
+      if (waitsForRelease && error === options.signal.reason) resolve(false)
       else reject(error)
     })
   })
@@ -95,7 +96,7 @@ function claim(locks, id, reloading = false) {
 | 情况 | 行为 |
 | --- | --- |
 | 旧记录损坏，例如 JSON 无法解析 | 忽略旧记录，在当前标签页写入新的空作用域。 |
-| 旧锁无法立即取得，或刷新时等待旧锁超过 350 毫秒 | 创建空作用域，并用新记录替换当前标签页的旧记录。刷新会等到超时才切换。 |
+| 旧锁被其他文档持有，或刷新、历史往返、恢复时等待旧锁超过 350 毫秒 | 创建空作用域，并用新记录替换当前标签页的旧记录。需要等待的导航会等到超时才切换。 |
 | Web Locks 不可用、`sessionStorage` 访问被拒绝、锁请求报错或无法认领新锁 | `openTabScopeStorage()` 返回的 Promise 会拒绝。 |
 | 初始化时无法写入新记录，例如存储配额已满 | 初始化抛出对应的写入错误。 |
 | 初始化成功后写入失败，例如存储配额已满 | `setItem()`、`removeItem()` 或 `clear()` 会同步抛错。内存值保留最近一次成功写入的状态。 |

@@ -15,14 +15,15 @@ python3 -m http.server 8000 --bind 127.0.0.1
 Tab Scope 用 `sessionStorage` 保存数据和作用域 ID，并为每个 ID 申请一把同源独占锁。即使两个标签页拿到同一个 ID，只有取得同名锁的文档才能沿用这份记录。
 
 ```js
-const restoredHistory = type === 'back_forward' && !browser.navigation?.activation?.from
-const record = restoredHistory ? null : readRecord(storage.getItem(recordKey))
-if (record && await claim(locks, record.id, type === 'reload')) {
+const type = browser.performance.getEntriesByType('navigation')[0]?.type
+const waitsForRelease = type === 'reload' || type === 'back_forward'
+const record = readRecord(storage.getItem(recordKey))
+if (record && await claim(locks, record.id, waitsForRelease)) {
   return createStorage(storage, record.id, record.entries)
 }
 ```
 
-原页还在持锁时，带着副本打开的新页会使用新 ID。刷新时，旧文档释放锁，新文档接过同一把锁，便能读取原来的数据。Chrome 重建导航历史时，库会先判断是否要跳过旧记录。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
+原页还在持锁时，带着副本打开的新页会使用新 ID。刷新、历史往返或恢复已关闭的标签页时，旧文档已释放锁，新文档接过同一把锁，便能读取原来的数据。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
 
 ## Showcase
 
@@ -60,7 +61,7 @@ if (record && await claim(locks, record.id, type === 'reload')) {
 | `history.state` | 保留 | 复制 | 恢复 | 空 |
 | URL Hash | 保留 | 随 URL 带入 | 随 URL 恢复 | 空 |
 | `window.name` | 保留 | 空 | 空 | 空 |
-| Tab Scope | 保留 | 空 | 空 | 空 |
+| Tab Scope | 保留 | 空 | 恢复 | 空 |
 | `sessionStorage` | 保留 | 复制 | 恢复 | 空 |
 | `localStorage`、IndexedDB、Cache Storage、OPFS | 保留 | 共享 | 共享 | 共享 |
 | 会话 Cookie、持久 Cookie | 保留 | 共享 | 共享 | 共享 |

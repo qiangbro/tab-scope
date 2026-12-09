@@ -227,7 +227,7 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   const restored = await (await restoredTarget).page()
   await restored.waitForSelector('body[data-ready]')
   assert.deepEqual(await readValues(restored), {
-    ...empty, ...shared(second), history: second, url: second, session: second,
+    ...empty, ...shared(second), history: second, url: second, tabScope: second, session: second,
   })
   await restored.close()
 
