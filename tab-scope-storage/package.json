@@ -1,6 +1,6 @@
 {
   "name": "tab-scope-storage",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Tab-scoped storage on the Web Locks API — like sessionStorage, but duplicated tabs start empty.",
   "keywords": [
     "web-locks",

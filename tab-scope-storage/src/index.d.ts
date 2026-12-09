@@ -18,5 +18,5 @@ export interface TabScopeStorage {
   clear(): void
 }
 
-/** 认领当前文档指定命名空间的标签页存储；同一文档内同一命名空间共享一次初始化。 */
+/** 认领指定命名空间的标签页存储。顶层文档和同源 iframe 共享初始化结果。 */
 export function openTabScopeStorage(options?: TabScopeStorageOptions): Promise<TabScopeStorage>
