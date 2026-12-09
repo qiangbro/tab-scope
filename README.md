@@ -23,13 +23,13 @@
 
 ## 快速上手
 
-[读写示例](./tab-scope-storage-quickstart/index.html) 是一个 HTML 文件，通过 `tabScopeStorage.setItem()` 和 `tabScopeStorage.getItem()` 读写。在仓库根目录启动静态服务器：
+[读写示例](./tab-scope-storage-quickstart/index.html) 是一个 HTML 文件，通过 `openTabScopeStorage({ namespace })` 打开默认或指定命名空间的存储，再用 `setItem()` 和 `getItem()` 读写。在仓库根目录启动静态服务器：
 
 ```sh
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-Windows 上一般用 `python` 代替 `python3`。用 Chrome 打开 [快速上手](http://127.0.0.1:8000/tab-scope-storage-quickstart/)。输入内容后点「写入」，再点「读取」查看结果。也可以刷新同一标签页后再读取。
+Windows 上一般用 `python` 代替 `python3`。用 Chrome 打开 [快速上手](http://127.0.0.1:8000/tab-scope-storage-quickstart/)。输入内容后点「写入」，再点「读取」查看结果。在「命名空间」输入任意名称即可读写独立分区（留空为默认分区），各分区数据互不影响；也可以刷新同一标签页后再读取。
 
 ## 核心原理
 

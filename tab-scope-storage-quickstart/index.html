@@ -8,37 +8,57 @@
   </head>
   <body>
     <h1>Tab Scope 快速上手</h1>
+    <p>在「命名空间」输入任意名称后读写，各分区数据互相隔离。</p>
+    <label for="namespace">命名空间</label>
+    <input id="namespace" placeholder="留空使用默认分区">
     <label for="message">内容</label>
     <input id="message">
     <button id="write" type="button" disabled>写入</button>
     <button id="read" type="button" disabled>读取</button>
-    <p><output for="message"></output></p>
+    <p><output for="namespace message"></output></p>
 
     <script type="module">
       import { openTabScopeStorage } from '../tab-scope-storage/src/index.js'
 
       const key = 'quickstart.message'
+      const namespace = document.querySelector('#namespace')
       const input = document.querySelector('#message')
       const output = document.querySelector('output')
       const write = document.querySelector('#write')
       const read = document.querySelector('#read')
+      /** 返回输入框当前命名空间的显示名称，留空时显示「默认」。 */
+      const label = () => namespace.value.trim() || '默认'
+      /** 按输入框内容打开对应的命名空间存储，同名分区共享一次初始化。 */
+      const storage = () => openTabScopeStorage({ namespace: namespace.value.trim() })
 
       try {
-        const tabScopeStorage = await openTabScopeStorage()
+        // 先打开默认分区，尽早暴露 Web Locks 等初始化错误。
+        await openTabScopeStorage()
 
-        // 点击写入按钮时，用固定的实验键保存输入框内容。
-        write.addEventListener('click', () => {
+        // 点击写入按钮时，用固定的实验键保存到当前命名空间。
+        write.addEventListener('click', async () => {
           try {
+            const tabScopeStorage = await storage()
             tabScopeStorage.setItem(key, input.value)
-            output.value = '已写入'
+            output.value = `已写入「${label()}」`
           } catch (error) {
             output.value = error.message
           }
         })
 
-        // 点击读取按钮时，读取同一个键并把结果显示到页面。
-        read.addEventListener('click', () => {
-          output.value = tabScopeStorage.getItem(key) ?? '暂无内容'
+        // 点击读取按钮时，从当前命名空间读取同一个键。
+        read.addEventListener('click', async () => {
+          try {
+            const tabScopeStorage = await storage()
+            output.value = tabScopeStorage.getItem(key) ?? `「${label()}」暂无内容`
+          } catch (error) {
+            output.value = error.message
+          }
+        })
+
+        // 修改命名空间时清空上一次的结果，避免误读。
+        namespace.addEventListener('input', () => {
+          output.value = ''
         })
 
         write.disabled = read.disabled = false
