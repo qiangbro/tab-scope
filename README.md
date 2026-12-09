@@ -10,9 +10,9 @@
 | --- | --- | --- | --- | --- |
 | Tab Scope | 保留 | 空 | 恢复 | 空 |
 | `sessionStorage` | 保留 | 复制 | 恢复 | 空 |
-| 页面内存 | 空 | 空 | 空 | 空 |
 | `history.state` | 保留 | 复制 | 恢复 | 空 |
 | URL Hash | 保留 | 随 URL 带入 | 随 URL 恢复 | 空 |
+| 页面内存 | 空 | 空 | 空 | 空 |
 | `window.name` | 保留 | 空 | 空 | 空 |
 | `localStorage`、IndexedDB、Cache Storage、OPFS | 保留 | 共享 | 共享 | 共享 |
 | 会话 Cookie、持久 Cookie | 保留 | 共享 | 共享 | 共享 |
