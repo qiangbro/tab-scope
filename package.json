@@ -1,6 +1,8 @@
 {
   "name": "tab-scope-workspace",
   "private": true,
+  "license": "MIT",
+  "author": "puzhongqiang <qiangbro@users.noreply.github.com>",
   "workspaces": [
     "tab-scope-storage",
     "tab-scope-storage-showcase",

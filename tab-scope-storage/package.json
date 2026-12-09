@@ -1,6 +1,26 @@
 {
   "name": "tab-scope-storage",
   "version": "0.1.0",
+  "description": "Tab-scoped storage on the Web Locks API — like sessionStorage, but duplicated tabs start empty.",
+  "keywords": [
+    "web-locks",
+    "tabs",
+    "storage",
+    "sessionstorage",
+    "pinia",
+    "zustand"
+  ],
+  "license": "MIT",
+  "author": "puzhongqiang <qiangbro@users.noreply.github.com>",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qiangbro/tab-scope.git",
+    "directory": "tab-scope-storage"
+  },
+  "bugs": {
+    "url": "https://github.com/qiangbro/tab-scope/issues"
+  },
+  "homepage": "https://github.com/qiangbro/tab-scope#readme",
   "type": "module",
   "sideEffects": false,
   "files": [

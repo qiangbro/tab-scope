@@ -6,10 +6,16 @@
  */
 export function createTabScopeZustandStorage(storage) {
   return {
-    /** 读取指定 store 的状态记录并解析 JSON，记录不存在时返回 null。 */
+    /** 读取指定 store 的状态记录并解析 JSON，记录不存在或损坏时返回 null。 */
     getItem(name) {
       const raw = storage.getItem(`zustand:${name}`)
-      return raw === null ? null : JSON.parse(raw)
+      if (raw === null) return null
+      try {
+        return JSON.parse(raw)
+      } catch {
+        // 损坏的状态按无记录处理，下次写入时覆盖。
+        return null
+      }
     },
     /** 将 Zustand 的完整持久化记录序列化后保存。 */
     setItem(name, value) {

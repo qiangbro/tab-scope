@@ -9,7 +9,13 @@ export function createTabScopePiniaPlugin(storage) {
     const key = `pinia:${store.$id}`
     const raw = storage.getItem(key)
     if (raw !== null) {
-      const state = JSON.parse(raw)
+      let state
+      try {
+        state = JSON.parse(raw)
+      } catch {
+        // 损坏的状态按无记录处理，下次写入时覆盖。
+        state = null
+      }
       if (state && typeof state === 'object' && !Array.isArray(state)) {
         store.$patch(state)
       }

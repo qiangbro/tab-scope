@@ -1,14 +1,35 @@
 # Tab Scope
 
+基于 Web Locks 的标签页作用域存储：刷新保留数据，复制标签页不复制，恢复已关闭的标签页沿用原作用域。仓库包含 [`tab-scope-storage`](./tab-scope-storage) 库（含 Pinia 和 Zustand 适配器）与三个交互式对比演示。
+
+## Chrome 对比结果
+
+以下结果来自本仓库[演示页](#原生-showcase)在 Chrome 的实测，以写入样本后的标签页为起点。「新开」使用不带样本的原始地址，「恢复」使用 Chrome 的「重新打开关闭的标签页」。
+
+| 存储 | 刷新 | 复制标签页 | 恢复关闭的标签页 | 同源新开 |
+| --- | --- | --- | --- | --- |
+| Tab Scope | 保留 | 空 | 恢复 | 空 |
+| `sessionStorage` | 保留 | 复制 | 恢复 | 空 |
+| 页面内存 | 空 | 空 | 空 | 空 |
+| `history.state` | 保留 | 复制 | 恢复 | 空 |
+| URL Hash | 保留 | 随 URL 带入 | 随 URL 恢复 | 空 |
+| `window.name` | 保留 | 空 | 空 | 空 |
+| `localStorage`、IndexedDB、Cache Storage、OPFS | 保留 | 共享 | 共享 | 共享 |
+| 会话 Cookie、持久 Cookie | 保留 | 共享 | 共享 | 共享 |
+
+- 打开带样本的完整 URL 时，URL Hash 会随链接带入。由原页通过 `window.open()` 打开且保留 opener 时，`sessionStorage` 也会复制初始值。
+- 保持协议和主机相同，改用另一端口运行实验。两种 Cookie 仍可读到样本，同源存储会从空白开始。无痕窗口有独立的存储，打开原始地址时所有样本均为空。
+- 使用同一个 Chrome 用户资料重启，且不恢复上次浏览会话。同源持久存储和持久 Cookie 仍保留，会话 Cookie 为空。实验中的持久 Cookie 有效期为 30 天。
+
 ## 快速上手
 
-[读写示例](./tab-scope-storage-quickstart/index.html) 是一个 HTML 文件，通过 `tabScopeStorage.setItem()` 和 `tabScopeStorage.getItem()` 读写。在仓库根目录启动静态服务器。
+[读写示例](./tab-scope-storage-quickstart/index.html) 是一个 HTML 文件，通过 `tabScopeStorage.setItem()` 和 `tabScopeStorage.getItem()` 读写。在仓库根目录启动静态服务器：
 
 ```sh
 python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-用 Chrome 打开 [快速上手](http://127.0.0.1:8000/tab-scope-storage-quickstart/)。输入内容后点「写入」，再点「读取」查看结果。也可以刷新同一标签页后再读取。
+Windows 上一般用 `python` 代替 `python3`。用 Chrome 打开 [快速上手](http://127.0.0.1:8000/tab-scope-storage-quickstart/)。输入内容后点「写入」，再点「读取」查看结果。也可以刷新同一标签页后再读取。
 
 ## 核心原理
 
@@ -51,29 +72,14 @@ if (record && await claim(locks, record.id, waitsForRelease)) {
 
 构建产物位于各自工程下的 `dist/`，可用静态服务器访问。
 
-## Chrome 对比结果
-
-下表以写入样本后的标签页为起点。「新开」使用不带样本的原始地址，「恢复」使用 Chrome 的「重新打开关闭的标签页」。
-
-| 存储 | 刷新 | 复制标签页 | 恢复关闭的标签页 | 同源新开 |
-| --- | --- | --- | --- | --- |
-| 页面内存 | 空 | 空 | 空 | 空 |
-| `history.state` | 保留 | 复制 | 恢复 | 空 |
-| URL Hash | 保留 | 随 URL 带入 | 随 URL 恢复 | 空 |
-| `window.name` | 保留 | 空 | 空 | 空 |
-| Tab Scope | 保留 | 空 | 恢复 | 空 |
-| `sessionStorage` | 保留 | 复制 | 恢复 | 空 |
-| `localStorage`、IndexedDB、Cache Storage、OPFS | 保留 | 共享 | 共享 | 共享 |
-| 会话 Cookie、持久 Cookie | 保留 | 共享 | 共享 | 共享 |
-
-- 打开带样本的完整 URL 时，URL Hash 会随链接带入。由原页通过 `window.open()` 打开且保留 opener 时，`sessionStorage` 也会复制初始值。
-- 保持协议和主机相同，改用另一端口运行实验。两种 Cookie 仍可读到样本，同源存储会从空白开始。无痕窗口有独立的存储，打开原始地址时所有样本均为空。
-- 使用同一个 Chrome 用户资料重启，且不恢复上次浏览会话。同源持久存储和持久 Cookie 仍保留，会话 Cookie 为空。实验中的持久 Cookie 有效期为 30 天。
-
 ## 自动化验证
 
-自动化测试需要 Node.js 22.12+。运行 `npm ci` 后，`npm test` 会检查适配器、TypeScript 类型和生产构建。Chrome 测试会验证原生页的作用域对比，以及 Pinia 和 Zustand 页通过各自适配器写入、刷新恢复、复制隔离与清空。测试默认查找 Chrome 的标准安装位置，也可以用 `CHROME_PATH` 指定可执行文件。
+自动化测试需要 Node.js 22.12+。运行 `npm ci` 后，`npm test` 会检查适配器、TypeScript 类型和生产构建。Chrome 测试会验证原生页的作用域对比，以及 Pinia 和 Zustand 页通过各自适配器写入、刷新恢复、复制隔离与清空。测试自动查找本机安装的 Chrome（Linux 默认 `/usr/bin/google-chrome`），也可以用 `CHROME_PATH` 指定可执行文件。
 
 用 `npm run dev` 可以通过 Vite 启动原生页，`npm test -w tab-scope-storage-showcase` 可单独运行原生页测试。根目录的 `npm run build` 会构建三个 Showcase。
 
 [库的 API 与适配器用法](./tab-scope-storage/README.md)
+
+## License
+
+[MIT](./LICENSE)

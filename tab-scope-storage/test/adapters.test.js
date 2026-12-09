@@ -55,3 +55,22 @@ test('Zustand 的 persist 恢复状态并支持清除', () => {
   first.persist.clearStorage()
   assert.equal(newCounter().getState().count, 0)
 })
+
+// 验证适配器遇到损坏的状态 JSON 时按无记录处理。
+test('适配器忽略损坏的状态 JSON', () => {
+  const piniaBackend = memoryStorage()
+  piniaBackend.setItem('pinia:corrupted', '{损坏')
+  const useCorrupted = defineStore('corrupted', { state: () => ({ count: 0 }) })
+  const pinia = createPinia().use(createTabScopePiniaPlugin(piniaBackend))
+  createSSRApp({}).use(pinia)
+  assert.equal(useCorrupted(pinia).count, 0)
+
+  const zustandBackend = memoryStorage()
+  zustandBackend.setItem('zustand:corrupted', '{损坏')
+  const storage = createTabScopeZustandStorage(zustandBackend)
+  const counter = createStore(persist(() => ({ count: 0 }), {
+    name: 'corrupted',
+    storage,
+  }))
+  assert.equal(counter.getState().count, 0)
+})
