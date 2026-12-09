@@ -1,6 +1,6 @@
 # Tab Scope
 
-基于 Web Locks 的标签页作用域存储：刷新保留数据，复制标签页不复制，恢复已关闭的标签页沿用原作用域。仓库包含 [`tab-scope-storage`](./tab-scope-storage) 库（含 Pinia 和 Zustand 适配器）与三个交互式对比演示。
+基于 Web Locks 的标签页作用域存储。正常刷新保留数据，复制标签页时从空作用域开始。Chrome 恢复已关闭的标签页时，可以通过原页留下的交接标记沿用旧作用域。仓库包含 [`tab-scope-storage`](./tab-scope-storage) 库（含 Pinia 和 Zustand 适配器）与三个交互式对比演示。
 
 ## Chrome 对比结果
 
@@ -33,18 +33,17 @@ Windows 上一般用 `python` 代替 `python3`。用 Chrome 打开 [快速上手
 
 ## 核心原理
 
-Tab Scope 用 `sessionStorage` 保存数据和作用域 ID，并为每个 ID 申请一把同源独占锁。即使两个标签页拿到同一个 ID，只有取得同名锁的文档才能沿用这份记录。
+Tab Scope 用 `sessionStorage` 保存分区数据，并为每个作用域 ID 申请一把同源独占锁。顶层页面和同源 iframe 共享一次认领。新文档只有在确认可以交接并取得旧锁后，才沿用原作用域。
 
 ```js
-const type = browser.performance.getEntriesByType('navigation')[0]?.type
-const waitsForRelease = type === 'reload' || type === 'back_forward'
-const record = readRecord(storage.getItem(recordKey))
-if (record && await claim(locks, record.id, waitsForRelease)) {
-  return createStorage(storage, record.id, record.entries)
+if (record && !openedByAnotherTab && (handoff === `${record.id}:1` || legacyNavigation)) {
+  // 先消费交接标记，避免等待取锁期间的副本再次使用它。
+  storage.setItem(handoffKey, `${record.id}:0`)
+  if (await claim(locks, record.id, true)) id = record.id
 }
 ```
 
-原页还在持锁时，带着副本打开的新页会使用新 ID。刷新、历史往返或恢复已关闭的标签页时，旧文档已释放锁，新文档接过同一把锁，便能读取原来的数据。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
+原文档在触发 `pagehide` 时写入交接标记。Chrome 复制活跃标签页时，副本拿到的记录仍标为使用中，即使原页随后关闭，副本也会从空作用域开始。正常刷新或恢复时，浏览器带回已完成交接的记录，新文档可以接过锁。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
 
 ## Showcase
 
@@ -53,7 +52,7 @@ if (record && await claim(locks, record.id, waitsForRelease)) {
 - [Pinia Showcase](./tab-scope-storage-showcase-pinia) 用 Vue `v-model` 绑定输入草稿，提交后由 Pinia 插件持久化 Tab Scope 样本。
 - [Zustand Showcase](./tab-scope-storage-showcase-zustand) 用 React 受控输入和 Zustand 的 `useStore` 同步草稿，提交后通过 `persist` 和 Tab Scope 适配器持久化样本。
 
-三个 Showcase 各自包含页面、存储对比代码和 Chrome 测试。各工程通过各自的入口使用 `tab-scope-storage`，并为同源共享存储使用独立的样本键。
+三个 Showcase 各自包含页面、存储对比代码和 Chrome 测试，并为同源共享存储使用独立的样本键。它们都使用仓库内的 `tab-scope-storage` 源码。原生页直接导入源码，Pinia 和 Zustand 通过 `file:../tab-scope-storage` 引用本地库。
 
 ## 原生 Showcase
 

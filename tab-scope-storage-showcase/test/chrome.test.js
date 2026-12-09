@@ -102,6 +102,7 @@ async function startServer(t) {
   const origin = await serveFiles(t, new Map([
     [showcasePath, html],
     [`${showcasePath}index.html`, html],
+    ['/frame-test.html', '<title>Tab Scope iframe 测试</title>'],
     [libraryPath, library],
   ]))
   return origin + showcasePath
@@ -125,17 +126,18 @@ async function openDriver(browser, extension) {
 }
 
 /** 用 Chrome 的复制标签页功能创建副本，并等待副本初始化。 */
-async function duplicateTab(browser, driver, original) {
+async function duplicateTab(browser, driver, original, closeSource = false) {
   const url = original.url()
   // 在浏览器中定位刚复制的实验标签页。
   const target = browser.waitForTarget((target) =>
     target.type() === 'page' && target.url() === url && target !== original.target())
   // 在扩展页面按 URL 查找原标签页并执行复制。
-  await driver.evaluate(async (sourceUrl) => {
+  await driver.evaluate(async (sourceUrl, closeSource) => {
     // 从标签页列表找出用于复制的原页。
     const tab = (await chrome.tabs.query({})).find((tab) => tab.url === sourceUrl)
     await chrome.tabs.duplicate(tab.id)
-  }, url)
+    if (closeSource) await chrome.tabs.remove(tab.id)
+  }, url, closeSource)
   const copy = await (await target).page()
   await copy.waitForSelector('body[data-ready]')
   return copy
@@ -179,6 +181,52 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
     return [before, afterRemove, storage.length, storage.key(0), sessionStorage.getItem('native-test')]
   }, libraryPath)
   assert.deepEqual(operations, [[2, '__proto__', '普通键'], [1, null], 0, null, '保留'])
+
+  // 在主页面写入一个命名空间，再由同源 iframe 打开另一个命名空间。
+  await original.evaluate(async (source) => {
+    const { openTabScopeStorage } = await import(source)
+    const game = await openTabScopeStorage({ namespace: 'game' })
+    game.setItem('note', '主页面的数据')
+    const frame = document.createElement('iframe')
+    document.body.append(frame)
+  }, libraryPath)
+  const frame = original.frames().find((frame) => frame.parentFrame() === original.mainFrame())
+  await frame.evaluate(async (source) => {
+    const { openTabScopeStorage } = await import(source)
+    const other = await openTabScopeStorage({ namespace: 'iframe' })
+    other.setItem('note', 'iframe 的数据')
+  }, libraryPath)
+  // 验证 iframe 初始化后，主页面数据仍可在刷新时读回。
+  await original.evaluate(() => document.querySelector('iframe').remove())
+  await original.reload()
+  await original.waitForSelector('body[data-ready]')
+  assert.equal(await original.evaluate(async (source) => {
+    const { openTabScopeStorage } = await import(source)
+    const scope = await openTabScopeStorage({ namespace: 'game' })
+    return scope.getItem('note')
+  }, libraryPath), '主页面的数据')
+
+  // iframe 先初始化并被移除后，顶层文档仍可接管页面交接。
+  const frameFirst = await browser.newPage()
+  await frameFirst.goto(new URL('/frame-test.html', url).href)
+  await frameFirst.evaluate(() => document.body.append(document.createElement('iframe')))
+  const firstFrame = frameFirst.frames().find((frame) => frame.parentFrame() === frameFirst.mainFrame())
+  await firstFrame.evaluate(async (source) => {
+    const { openTabScopeStorage } = await import(source)
+    const scope = await openTabScopeStorage({ namespace: 'game' })
+    scope.setItem('note', 'iframe 先写入')
+  }, libraryPath)
+  await frameFirst.evaluate(() => document.querySelector('iframe').remove())
+  // 以顶层文档身份读取同一分区，然后刷新再读取。
+  const readFrameNote = (page) => page.evaluate(async (source) => {
+    const { openTabScopeStorage } = await import(source)
+    const scope = await openTabScopeStorage({ namespace: 'game' })
+    return scope.getItem('note')
+  }, libraryPath)
+  assert.equal(await readFrameNote(frameFirst), 'iframe 先写入')
+  await frameFirst.reload()
+  assert.equal(await readFrameNote(frameFirst), 'iframe 先写入')
+  await frameFirst.close()
 
   const first = '原始标签 🍪 &=%'
   const second = '独立数据'
@@ -258,6 +306,8 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   assert.equal(await original.evaluate(() => sessionStorage.getItem('native-test')), '保留')
 
   await writeSample(original, second)
+  const lastCopy = await duplicateTab(browser, driver, original, true)
+  assert.equal((await readValues(lastCopy)).tabScope, null)
   await browser.close()
   const restarted = await puppeteer.launch({
     ...(chromePath ? { executablePath: chromePath } : { channel: 'chrome' }),

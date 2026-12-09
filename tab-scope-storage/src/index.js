@@ -1,20 +1,39 @@
 const recordKey = 'tab-scope-storage:v1'
-/** 同一文档内按命名空间缓存初始化结果。 */
-const openings = new Map()
-let scopeOpening
+const handoffKey = 'tab-scope-storage:handoff:v1'
+const contextKey = Symbol.for('tab-scope-storage:v1:context')
 
 /**
- * 获取当前文档指定命名空间的标签页存储，同一文档内的调用共享一次初始化。
+ * 获取指定命名空间的标签页存储，顶层文档和同源 iframe 共享初始化结果。
  * 每个命名空间保存在独立的 sessionStorage 记录里，写入只重写当前分区的记录。
  * @param {{ namespace?: string }} [options] 可选的对象选项。
  * @returns {Promise<import('./index.js').TabScopeStorage>} 已认领的标签页存储。
  */
 export function openTabScopeStorage(options) {
   const namespace = readNamespace(options)
-  let opening = openings.get(namespace)
+  let browser
+  try {
+    browser = getHostWindow()
+  } catch (error) {
+    return Promise.reject(error)
+  }
+
+  // 同源 iframe 和同页的多份模块共享顶层文档的认领结果及数据缓存。
+  const context = browser[contextKey] ??= {
+    openings: new Map(),
+    scopeOpening: claimScope(browser),
+    handoffOwners: new WeakSet(),
+  }
+  const document = globalThis.window.document
+  if (!context.handoffOwners.has(document)) {
+    context.handoffOwners.add(document)
+    // 每个参与文档各注册一次，iframe 被移除后其他文档仍能交接。
+    // 认领失败由分区初始化的 Promise 返回给调用方。
+    context.scopeOpening.then((id) => trackHandoff(browser, id), () => {})
+  }
+  let opening = context.openings.get(namespace)
   if (!opening) {
-    opening = open(namespace)
-    openings.set(namespace, opening)
+    opening = open(browser, context.scopeOpening, namespace)
+    context.openings.set(namespace, opening)
   }
   return opening
 }
@@ -29,46 +48,88 @@ function readNamespace(options) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError('openTabScopeStorage 的参数必须是 { namespace?: string } 形式的对象。')
   }
-  const namespace = options.namespace ?? ''
+  const { namespace = '' } = options
   if (typeof namespace !== 'string') throw new TypeError('namespace 必须是字符串。')
   return namespace
 }
 
-/**
- * 取得当前文档已认领的作用域 ID，所有命名空间共享这次认领。
- * @returns {Promise<string>} 当前文档可用的作用域 ID。
- */
-function openScope() {
-  return scopeOpening ??= claimScope()
+/** 取得可共享存储的顶层窗口。跨源嵌入页在操作存储前返回错误。 */
+function getHostWindow() {
+  const browser = globalThis.window
+  if (!browser) throw new Error('Tab Scope 需要支持 Web Locks 的安全上下文（HTTPS 或 localhost）。')
+  const host = browser.top ?? browser
+  if (host === browser) return browser
+  try {
+    // 使用文档继承的 origin，兼容同源 about:blank 和 srcdoc。
+    if (browser.origin === host.origin) return host
+  } catch {
+    // 浏览器可能直接拒绝读取跨源窗口的 origin。
+  }
+  throw new Error('Tab Scope 需要与顶层窗口同源。')
 }
 
 /**
  * 尝试认领旧作用域，取锁失败时生成新的 ID 并写入空的默认记录。
  * 默认记录同时是默认分区的数据记录，也是各分区用来发现作用域 ID 的锚点。
+ * @param {Window} browser 当前标签页的顶层窗口。
  * @returns {Promise<string>} 当前文档认领到的作用域 ID。
  */
-async function claimScope() {
-  const browser = globalThis.window
-  const locks = browser?.navigator.locks
+async function claimScope(browser) {
+  const locks = browser.navigator.locks
   if (!locks) throw new Error('Tab Scope 需要支持 Web Locks 的安全上下文（HTTPS 或 localhost）。')
 
   const storage = browser.sessionStorage
   const type = browser.performance.getEntriesByType('navigation')[0]?.type
-  // 刷新、历史往返和恢复已关闭的标签页，旧文档都可能稍后才释放锁。
-  const waitsForRelease = type === 'reload' || type === 'back_forward'
   const record = readRecord(storage.getItem(recordKey))
+  const handoff = storage.getItem(handoffKey)
+  // 旧版记录没有交接标记，首次刷新或有明确历史来源的往返可以迁移。
+  const legacyNavigation = handoff === null &&
+    (type === 'reload' || (type === 'back_forward' && browser.navigation?.activation?.from))
+  const openedByAnotherTab = type === 'navigate' && browser.opener && !browser.navigation?.activation?.from
+
   let id
-  if (record && await claim(locks, record.id, waitsForRelease)) {
-    id = record.id
-  } else {
+  if (record && !openedByAnotherTab && (handoff === `${record.id}:1` || legacyNavigation)) {
+    // 先消费交接标记，避免等待取锁期间的副本再次使用它。
+    storage.setItem(handoffKey, `${record.id}:0`)
+    if (await claim(locks, record.id, true)) id = record.id
+  }
+  if (id === undefined) {
     id = browser.crypto.randomUUID()
     if (!await claim(locks, id)) throw new Error('无法认领新的 Tab Scope。')
     storage.setItem(recordKey, JSON.stringify({ id, entries: [] }))
+    storage.setItem(handoffKey, `${id}:0`)
   }
 
   // 启动时顺带清理其他作用域留下的分区，避免 sessionStorage 累积过期记录。
   cleanRecords(storage, id)
   return id
+}
+
+/**
+ * 在页面离开时标记可交接的作用域，往返缓存中的旧文档回来时重新标记为使用中。
+ * @param {Window} browser 当前标签页的顶层窗口。
+ * @param {string} id 当前作用域 ID。
+ */
+function trackHandoff(browser, id) {
+  const active = `${id}:0`
+  const released = `${id}:1`
+
+  /** 只更新属于当前作用域的标记。浏览器拒绝访问时按未交接处理。 */
+  function changeMarker(previous, next) {
+    try {
+      const storage = browser.sessionStorage
+      if (storage.getItem(handoffKey) === previous) storage.setItem(handoffKey, next)
+    } catch {
+      // 生命周期事件发生时，浏览器可能已限制存储访问。
+    }
+  }
+
+  // Chrome 关闭时保存原页更新后的标记，已复制出去的记录保留使用中状态。
+  browser.addEventListener('pagehide', () => changeMarker(active, released))
+  // 从往返缓存恢复时，文档重新成为活跃的持锁方。
+  browser.addEventListener('pageshow', (event) => {
+    if (event.persisted) changeMarker(released, active)
+  })
 }
 
 /**
@@ -100,12 +161,14 @@ function partitionKey(namespace) {
 
 /**
  * 打开当前作用域下指定命名空间的分区记录。
+ * @param {Window} browser 当前标签页的顶层窗口。
+ * @param {Promise<string>} scopeOpening 共享的作用域认领结果。
  * @param {string} namespace 命名空间名称，空字符串表示默认分区。
  * @returns {Promise<import('./index.js').TabScopeStorage>} 只操作当前分区的存储对象。
  */
-async function open(namespace) {
-  const id = await openScope()
-  const storage = globalThis.window.sessionStorage
+async function open(browser, scopeOpening, namespace) {
+  const id = await scopeOpening
+  const storage = browser.sessionStorage
   const key = partitionKey(namespace)
   const record = readRecord(storage.getItem(key))
   if (record && record.id === id) return createStorage(storage, id, key, record.entries)
@@ -124,9 +187,11 @@ function readRecord(raw) {
   if (raw === null) return null
   try {
     const record = JSON.parse(raw)
-    if (typeof record.id === 'string' && Array.isArray(record.entries)) {
-      return { id: record.id, entries: new Map(record.entries) }
-    }
+    if (typeof record?.id !== 'string' || !Array.isArray(record.entries)) return null
+    // 底层键值格式与公开接口一致，损坏的条目作废整条记录。
+    const validEntries = record.entries.every((entry) => Array.isArray(entry) && entry.length === 2 &&
+      typeof entry[0] === 'string' && typeof entry[1] === 'string')
+    if (validEntries) return { id: record.id, entries: new Map(record.entries) }
   } catch {
     // 无法读取的记录按空作用域处理。
   }

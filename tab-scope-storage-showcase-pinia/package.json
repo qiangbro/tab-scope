@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "pinia": "^3.0.4",
-    "tab-scope-storage": "0.1.0",
+    "tab-scope-storage": "file:../tab-scope-storage",
     "vue": "^3.5.47"
   },
   "devDependencies": {

@@ -39,6 +39,24 @@ test('Pinia 立即持久化并在新实例中恢复状态', () => {
   assert.equal(newCounter().count, 8)
 })
 
+// 验证 Pinia 恢复嵌套对象时保留已删除的键。
+test('Pinia 恢复时不会复活已删除的嵌套字段', () => {
+  const storage = memoryStorage()
+  // 提供带初始快捷键的状态。
+  const useSettings = defineStore('settings', { state: () => ({ shortcuts: { first: 'A', second: 'B' } }) })
+
+  /** 在独立的 Pinia 实例中打开设置。 */
+  function openSettings() {
+    const pinia = createPinia().use(createTabScopePiniaPlugin(storage))
+    createSSRApp({}).use(pinia)
+    return useSettings(pinia)
+  }
+
+  // 删除初始配置里的一个快捷键，并验证新实例读取到保存的状态。
+  openSettings().$patch((state) => { delete state.shortcuts.first })
+  assert.deepEqual(openSettings().shortcuts, { second: 'B' })
+})
+
 // 验证 Zustand 新实例能恢复持久化状态，且清空后回到初始状态。
 test('Zustand 的 persist 恢复状态并支持清除', () => {
   const storage = createTabScopeZustandStorage(memoryStorage())

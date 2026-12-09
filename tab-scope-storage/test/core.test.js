@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 const recordKey = 'tab-scope-storage:v1'
+const handoffKey = 'tab-scope-storage:handoff:v1'
 let moduleVersion = 0
 
 /** 用独立的查询串加载库模块，让每个用例拥有全新的初始化缓存。 */
@@ -10,8 +11,8 @@ function load() {
 }
 
 /** 创建内存 sessionStorage，并记录写入过的记录键。 */
-function createStorage() {
-  const values = new Map()
+function createStorage(records = []) {
+  const values = new Map(records)
   return {
     values,
     /** 当前存储的记录数量。 */
@@ -45,11 +46,15 @@ function createLocks(held = new Set()) {
 
 /** 安装伪造的浏览器环境，返回其中的会话存储后端。 */
 function install(storage = createStorage(), locks = createLocks(), type = 'navigate') {
+  const events = new EventTarget()
   globalThis.window = {
+    document: {},
     sessionStorage: storage,
     navigator: { locks },
     crypto: globalThis.crypto,
     performance: { getEntriesByType: () => [{ type }] },
+    addEventListener: events.addEventListener.bind(events),
+    dispatchEvent: events.dispatchEvent.bind(events),
   }
   return storage
 }
@@ -59,7 +64,7 @@ function readRecord(storage, key) {
   return JSON.parse(storage.getItem(key))
 }
 
-// 验证默认命名空间仍使用唯一的 v1 记录键。
+// 验证默认命名空间仍使用 v1 数据键，交接状态单独保存。
 test('默认命名空间沿用 tab-scope-storage:v1 记录', async (t) => {
   t.after(() => { delete globalThis.window })
   const storage = install()
@@ -68,7 +73,7 @@ test('默认命名空间沿用 tab-scope-storage:v1 记录', async (t) => {
   const tabScopeStorage = await openTabScopeStorage()
   tabScopeStorage.setItem('name', '新玩家')
 
-  assert.deepEqual([...storage.values.keys()], [recordKey])
+  assert.deepEqual([...storage.values.keys()], [recordKey, handoffKey])
   assert.deepEqual(readRecord(storage, recordKey).entries, [['name', '新玩家']])
 })
 
@@ -123,6 +128,7 @@ test('刷新后命名空间恢复原有数据', async (t) => {
   const { id } = readRecord(storage, `${recordKey}:game`)
 
   // 刷新：旧文档随卸载释放锁，新文档看到 reload 导航类型。
+  window.dispatchEvent(new Event('pagehide'))
   install(storage, createLocks(), 'reload')
   const secondModule = await load()
   const second = await secondModule.openTabScopeStorage({ namespace: 'game' })
@@ -132,6 +138,57 @@ test('刷新后命名空间恢复原有数据', async (t) => {
   // 同一作用域的其他分区不会被启动清理误删。
   assert.equal(secondLeft.getItem('note'), '保留')
   assert.equal(readRecord(storage, `${recordKey}:game`).id, id)
+})
+
+// 验证独立模块实例能共享当前文档的认领结果和命名空间。
+test('同一文档加载两份模块仍共享存储', async (t) => {
+  t.after(() => { delete globalThis.window })
+  install()
+  const firstModule = await load()
+  const first = await firstModule.openTabScopeStorage({ namespace: 'game' })
+  first.setItem('note', '保留')
+  const secondModule = await load()
+  const second = await secondModule.openTabScopeStorage({ namespace: 'game' })
+  assert.equal(second.getItem('note'), '保留')
+  assert.equal(first, second)
+})
+
+// 验证形状合法但键值类型错误的记录也会被丢弃。
+test('底层记录的键和值必须都是字符串', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install(createStorage(), createLocks(), 'reload')
+  storage.setItem(recordKey, JSON.stringify({ id: 'legacy', entries: [['name', 123], [77, 'value']] }))
+  const { openTabScopeStorage } = await load()
+  const scope = await openTabScopeStorage()
+  assert.equal(scope.getItem('name'), null)
+  assert.equal(scope.key(0), null)
+  assert.deepEqual(readRecord(storage, recordKey).entries, [])
+})
+
+// 验证原有记录没有交接标记时仍可在普通刷新时迁移。
+test('刷新时兼容没有交接标记的旧版记录', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install(createStorage(), createLocks(), 'reload')
+  storage.setItem(recordKey, JSON.stringify({ id: 'legacy', entries: [['name', '保留']] }))
+  const { openTabScopeStorage } = await load()
+  assert.equal((await openTabScopeStorage()).getItem('name'), '保留')
+  assert.equal(storage.getItem(handoffKey), 'legacy:0')
+})
+
+// 验证跨源嵌入页在接触存储前被拒绝。
+test('与顶层窗口不同源时拒绝初始化', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  window.origin = 'https://iframe.example.test'
+  window.top = {
+    /** 模拟浏览器拒绝跨源访问顶层窗口的 origin。 */
+    get origin() { throw new DOMException('Blocked', 'SecurityError') },
+  }
+  const { openTabScopeStorage } = await load()
+  await assert.rejects(openTabScopeStorage(), /与顶层窗口同源/)
+  window.top = { origin: 'https://parent.example.test' }
+  await assert.rejects(openTabScopeStorage(), /与顶层窗口同源/)
+  assert.equal(storage.length, 0)
 })
 
 // 验证复制标签页取不到旧锁时，命名空间从空作用域开始。
@@ -144,16 +201,37 @@ test('复制标签页的命名空间从空作用域开始', async (t) => {
   const { id } = readRecord(storage, `${recordKey}:game`)
 
   // 副本复制了同一份 sessionStorage，但原页仍持有作用域锁。
-  install(storage, createLocks(new Set([`${recordKey}:${id}`])))
+  const duplicate = install(createStorage(storage.values), createLocks(new Set([`${recordKey}:${id}`])))
   const copyModule = await load()
   const copy = await copyModule.openTabScopeStorage({ namespace: 'game' })
 
   assert.equal(copy.length, 0)
-  const record = readRecord(storage, `${recordKey}:game`)
+  const record = readRecord(duplicate, `${recordKey}:game`)
   assert.notEqual(record.id, id)
   assert.deepEqual(record.entries, [])
   // 原页内存中的数据不受副本覆盖记录的影响。
   assert.equal(original.getItem('seat'), '1')
+})
+
+// 验证复制后立即关闭原页，副本的快照与原页的恢复记录保持隔离。
+test('原页关闭前产生的副本不会取得旧作用域', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const original = install()
+  const sourceModule = await load()
+  const source = await sourceModule.openTabScopeStorage({ namespace: 'game' })
+  source.setItem('note', '原页数据')
+  const duplicate = createStorage(original.values)
+  window.dispatchEvent(new Event('pagehide'))
+
+  install(duplicate, createLocks(), 'back_forward')
+  const copyModule = await load()
+  const copy = await copyModule.openTabScopeStorage({ namespace: 'game' })
+  assert.equal(copy.getItem('note'), null)
+
+  install(original, createLocks(), 'back_forward')
+  const restoredModule = await load()
+  const restored = await restoredModule.openTabScopeStorage({ namespace: 'game' })
+  assert.equal(restored.getItem('note'), '原页数据')
 })
 
 // 验证清空命名空间只影响当前分区。
@@ -187,15 +265,16 @@ test('启动时清理其他作用域遗留的分区', async (t) => {
   storage.values.set('native-test', '保留')
 
   // 副本复制了同一份 sessionStorage，但原页仍持有作用域锁。
-  install(storage, createLocks(new Set([`${recordKey}:${id}`])))
+  const duplicate = install(createStorage(storage.values), createLocks(new Set([`${recordKey}:${id}`])))
   const copyModule = await load()
   const copy = await copyModule.openTabScopeStorage({ namespace: 'game' })
 
   assert.equal(copy.length, 0)
   // 其他作用域的遗留分区和损坏记录会被删掉，应用自己的键保留。
-  assert.equal(storage.getItem(`${recordKey}:left`), null)
-  assert.equal(storage.getItem(`${recordKey}:broken`), null)
-  assert.equal(storage.getItem('native-test'), '保留')
+  assert.equal(duplicate.getItem(`${recordKey}:left`), null)
+  assert.equal(duplicate.getItem(`${recordKey}:broken`), null)
+  assert.equal(duplicate.getItem('native-test'), '保留')
+  assert.equal(readRecord(storage, `${recordKey}:left`).id, id)
 })
 
 // 验证参数必须是对象，namespace 必须是字符串。
@@ -206,4 +285,5 @@ test('非法参数同步抛出 TypeError', async (t) => {
 
   assert.throws(() => openTabScopeStorage('legacy'), TypeError)
   assert.throws(() => openTabScopeStorage({ namespace: 1 }), TypeError)
+  assert.throws(() => openTabScopeStorage({ namespace: null }), TypeError)
 })

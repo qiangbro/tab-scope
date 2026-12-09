@@ -8,9 +8,6 @@
     "build": "vite build",
     "test": "node --test"
   },
-  "dependencies": {
-    "tab-scope-storage": "0.1.0"
-  },
   "devDependencies": {
     "puppeteer-core": "^26.0.0",
     "vite": "^8.4.2"

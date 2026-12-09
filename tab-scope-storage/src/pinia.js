@@ -17,7 +17,12 @@ export function createTabScopePiniaPlugin(storage) {
         state = null
       }
       if (state && typeof state === 'object' && !Array.isArray(state)) {
-        store.$patch(state)
+        // 逐个替换已保存的顶层字段，避免深度合并复活已删除的嵌套键。
+        store.$patch((current) => {
+          for (const [name, value] of Object.entries(state)) {
+            if (name !== '__proto__') current[name] = value
+          }
+        })
       }
     }
 
