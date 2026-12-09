@@ -10,12 +10,17 @@ export function createTabScopeZustandStorage(storage) {
     getItem(name) {
       const raw = storage.getItem(`zustand:${name}`)
       if (raw === null) return null
+      let record
       try {
-        return JSON.parse(raw)
+        record = JSON.parse(raw)
       } catch {
-        // 损坏的状态按无记录处理，下次写入时覆盖。
         return null
       }
+      if (!record || typeof record !== 'object' || Array.isArray(record) || !Object.hasOwn(record, 'state') ||
+          (Object.hasOwn(record, 'version') && !Number.isFinite(record.version))) {
+        return null
+      }
+      return record
     },
     /** 将 Zustand 的完整持久化记录序列化后保存。 */
     setItem(name, value) {

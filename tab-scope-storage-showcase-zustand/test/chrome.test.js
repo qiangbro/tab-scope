@@ -262,4 +262,20 @@ test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { 
       await original.evaluate(() => sessionStorage.removeItem('quota-test'))
     }
   })
+
+  await t.test('浏览器清除 IndexedDB 后无需刷新即可继续读写', async () => {
+    await writeSample(original, '清除前')
+    assert.equal((await readValues(original)).indexedDB, '清除前')
+    const session = await original.createCDPSession()
+    try {
+      await session.send('Storage.clearDataForOrigin', { origin, storageTypes: 'indexeddb' })
+    } finally {
+      await session.detach()
+    }
+
+    await clickButton(original, 'read')
+    assert.equal((await readValues(original)).indexedDB, null)
+    await writeSample(original, '清除后')
+    assert.equal((await readValues(original)).indexedDB, '清除后')
+  })
 })

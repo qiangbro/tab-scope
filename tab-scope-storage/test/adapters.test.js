@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createSSRApp, reactive } from 'vue'
+import { computed, createSSRApp, reactive, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
 import { createPinia, defineStore } from 'pinia'
 import { persist } from 'zustand/middleware'
 import { createStore } from 'zustand/vanilla'
@@ -18,6 +18,13 @@ function memoryStorage() {
     /** 从内存中删除指定键。 */
     removeItem: (key) => values.delete(key),
   }
+}
+
+/** 在独立的 Pinia 实例中打开指定 store。 */
+function openPiniaStore(useStore, storage) {
+  const pinia = createPinia().use(createTabScopePiniaPlugin(storage))
+  createSSRApp({}).use(pinia)
+  return useStore(pinia)
 }
 
 // 验证 Pinia 写入后立刻创建新实例也能恢复状态。
@@ -101,6 +108,79 @@ test('Pinia 恢复 Setup Store 后仍能持久化响应式对象和数组的变�
   assert.deepEqual(reopened.tabs, ['home', 'settings'])
 })
 
+for (const makeRef of [ref, shallowRef]) {
+  test(`Pinia 恢复共享初始对象的 ${makeRef.name} 时保留各自的值并更新计算属性`, () => {
+    const storage = memoryStorage()
+    const defaults = { size: 12 }
+    const useEditor = defineStore('editor', () => {
+      const left = makeRef(defaults)
+      const right = makeRef(defaults)
+      const edits = ref(0)
+      const label = computed(() => `${left.value.size}/${right.value.size}`)
+      watch(label, () => {}, { immediate: true })
+
+      /** 分别更换左右视图的设置。 */
+      function resize() {
+        left.value = { size: 14 }
+        right.value = { size: 18 }
+      }
+
+      return { left, right, edits, label, resize }
+    })
+
+    openPiniaStore(useEditor, storage).resize()
+    const restored = openPiniaStore(useEditor, storage)
+    assert.equal(restored.label, '14/18')
+    assert.equal(defaults.size, 12)
+    restored.edits++
+    assert.deepEqual(JSON.parse(storage.getItem('pinia:editor')), {
+      left: { size: 14 }, right: { size: 18 }, edits: 1,
+    })
+  })
+}
+
+test('Pinia 恢复浅响应式对象的普通子字段后更新计算属性', () => {
+  const storage = memoryStorage()
+  const useEditor = defineStore('shallow-editor', () => {
+    const layout = shallowReactive({ panel: { size: 12 } })
+    const size = computed(() => layout.panel.size)
+    watch(size, () => {}, { immediate: true })
+    return { layout, size }
+  })
+
+  openPiniaStore(useEditor, storage).layout.panel = { size: 14 }
+  const restored = openPiniaStore(useEditor, storage)
+  assert.equal(restored.size, 14)
+  assert.equal(toRaw(restored.layout), toRaw(restored.$state.layout))
+})
+
+test('Pinia 恢复类实例后保留原型并持久化后续变更', () => {
+  const storage = memoryStorage()
+  class Preferences {
+    zoom = 1
+  }
+
+  const usePreferences = defineStore('preferences', () => {
+    const prefs = reactive(new Preferences())
+    /** 编辑初始化时创建的响应式实例。 */
+    function setZoom(zoom) { prefs.zoom = zoom }
+    return { prefs, setZoom }
+  })
+
+  openPiniaStore(usePreferences, storage).setZoom(2)
+  const restored = openPiniaStore(usePreferences, storage)
+  assert.ok(restored.prefs instanceof Preferences)
+  assert.equal(restored.prefs, restored.$state.prefs)
+  assert.equal(restored.prefs.zoom, 2)
+  restored.setZoom(3)
+  assert.equal(openPiniaStore(usePreferences, storage).prefs.zoom, 3)
+
+  storage.setItem('pinia:preferences', '{"prefs":[]}')
+  const fallback = openPiniaStore(usePreferences, storage)
+  assert.equal(fallback.prefs, fallback.$state.prefs)
+  assert.equal(fallback.prefs.zoom, 1)
+})
+
 // 验证 Zustand 新实例能恢复持久化状态，且清空后回到初始状态。
 test('Zustand 的 persist 恢复状态并支持清除', () => {
   const storage = createTabScopeZustandStorage(memoryStorage())
@@ -134,5 +214,28 @@ test('适配器忽略损坏的状态 JSON', () => {
     name: 'corrupted',
     storage,
   }))
+  assert.equal(counter.getState().count, 0)
+})
+
+test('Zustand 忽略结构无效的快照并读取合法的 JSON 状态', () => {
+  const backend = memoryStorage()
+  const storage = createTabScopeZustandStorage(backend)
+  backend.setItem('zustand:missing-state', '{"version":1,"data":{"count":7}}')
+  backend.setItem('zustand:invalid-version', '{"state":{},"version":"1"}')
+  backend.setItem('zustand:array', '[]')
+  backend.setItem('zustand:null-state', '{"state":null}')
+  backend.setItem('zustand:number-state', '{"state":0,"version":1}')
+  assert.equal(storage.getItem('invalid-version'), null)
+  assert.equal(storage.getItem('array'), null)
+  assert.deepEqual(storage.getItem('null-state'), { state: null })
+  assert.deepEqual(storage.getItem('number-state'), { state: 0, version: 1 })
+
+  const counter = createStore(persist(() => ({ count: 0 }), {
+    name: 'missing-state',
+    storage,
+    version: 2,
+    migrate: (state) => ({ count: state.count }),
+  }))
+  assert.equal(counter.persist.hasHydrated(), true)
   assert.equal(counter.getState().count, 0)
 })

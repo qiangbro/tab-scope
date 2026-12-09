@@ -1,6 +1,6 @@
 # Tab Scope
 
-基于 Web Locks 的标签页作用域存储。正常刷新保留数据，复制标签页时从空作用域开始。Chrome 恢复已关闭的标签页时，可以通过原页留下的交接标记沿用旧作用域。仓库包含 [`tab-scope-storage`](./tab-scope-storage) 库（含 Pinia 和 Zustand 适配器）与三个交互式对比演示。
+基于 Web Locks 的标签页作用域存储。正常刷新保留数据，复制标签页时从空作用域开始。Chrome 恢复已关闭的标签页时，如果浏览器无法确认原标签页身份，Tab Scope 会从空作用域开始。仓库包含 [`tab-scope-storage`](./tab-scope-storage) 库（含 Pinia 和 Zustand 适配器）与三个交互式对比演示。
 
 ## Chrome 对比结果
 
@@ -8,7 +8,7 @@
 
 | 存储 | 刷新 | 复制标签页 | 恢复关闭的标签页 | 同源新开 |
 | --- | --- | --- | --- | --- |
-| Tab Scope | 保留 | 空 | 恢复 | 空 |
+| Tab Scope | 保留 | 空 | 空 | 空 |
 | `sessionStorage` | 保留 | 复制 | 恢复 | 空 |
 | `history.state` | 保留 | 复制 | 恢复 | 空 |
 | URL Hash | 保留 | 随 URL 带入 | 随 URL 恢复 | 空 |
@@ -38,12 +38,12 @@ Tab Scope 用 `sessionStorage` 保存分区数据，并为每个作用域 ID 申
 ```js
 if (previousId !== undefined) {
   // 先消费交接标记，避免等待取锁期间的副本再次使用它。
-  storage.setItem(handoffKey, `${previousId}:0`)
+  markActive(storage, previousId)
   if (await claim(locks, previousId, true)) id = previousId
 }
 ```
 
-原文档在 `pagehide` 时记录离开前的历史条目。新文档先根据导航信息确认交接，再申请旧锁。Chrome 复制使用中的页面，或复制未初始化本库的中间页再后退时，副本会从空作用域开始。正常刷新和 Chrome 恢复刚关闭的原标签页仍可读回数据。浏览器缺少连续性证据时，新文档会创建空作用域。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
+原文档在 `pagehide` 时记录离开前的历史条目。新文档先根据导航信息确认交接，再申请旧锁。Chrome 复制使用中的页面，或复制未初始化本库的中间页再后退时，副本会从空作用域开始。同一标签页正常刷新仍可读回数据。关闭后直接恢复与其副本可能具有相同的浏览器信号，Tab Scope 在这类情况下会创建空作用域。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
 
 ## Showcase
 

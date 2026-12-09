@@ -1,5 +1,6 @@
 const recordKey = 'tab-scope-storage:v1'
 const handoffKey = 'tab-scope-storage:handoff:v1'
+const handoffCapacity = 512
 const contextKey = Symbol.for('tab-scope-storage:v1:context')
 
 /**
@@ -90,14 +91,14 @@ async function claimScope(browser) {
   let id
   if (previousId !== undefined) {
     // 先消费交接标记，避免等待取锁期间的副本再次使用它。
-    storage.setItem(handoffKey, `${previousId}:0`)
+    markActive(storage, previousId)
     if (await claim(locks, previousId, true)) id = previousId
   }
   if (id === undefined) {
     id = browser.crypto.randomUUID()
     if (!await claim(locks, id)) throw new Error('无法认领新的 Tab Scope。')
     storage.setItem(recordKey, JSON.stringify({ id, entries: [] }))
-    storage.setItem(handoffKey, `${id}:0`)
+    markActive(storage, id)
   }
 
   // 启动时顺带清理其他作用域留下的分区，避免 sessionStorage 累积过期记录。
@@ -105,14 +106,26 @@ async function claimScope(browser) {
   return id
 }
 
+/** 在应用写入数据前为交接信息预留空间，满配额升级时复用旧标记的容量。 */
+function markActive(storage, id) {
+  const active = `${id}:0`
+  try {
+    storage.setItem(handoffKey, active.padEnd(handoffCapacity))
+  } catch (error) {
+    if (error?.name !== 'QuotaExceededError') throw error
+    storage.setItem(handoffKey, active.padEnd(storage.getItem(handoffKey)?.length ?? 0))
+  }
+}
+
 /** 读取已交接的作用域和离开前的文档信息，兼容旧版的释放标记。 */
 function readHandoff(raw) {
-  if (raw?.endsWith(':1')) return { id: raw.slice(0, -2), entryId: null, url: null }
-  if (!raw?.startsWith('{')) return null
+  const marker = raw?.trimEnd()
+  if (marker?.endsWith(':1')) return { id: marker.slice(0, -2), entryId: null, url: null, navigated: null }
+  if (!marker?.startsWith('{')) return null
   try {
-    const { id, entryId, url, navigated, historyLength } = JSON.parse(raw)
+    const { id, entryId, url, navigated, historyLength } = JSON.parse(marker)
     if (typeof id === 'string' && (entryId === null || typeof entryId === 'string') &&
-      (url === null || typeof url === 'string') && typeof navigated === 'boolean' &&
+      (url === null || typeof url === 'string') && (navigated === null || typeof navigated === 'boolean') &&
       (historyLength === null || Number.isSafeInteger(historyLength))) {
       return { id, entryId, url, navigated, historyLength }
     }
@@ -124,21 +137,28 @@ function readHandoff(raw) {
 
 /** 根据浏览器提供的导航信号，判断当前文档能否接收这次交接。 */
 function canResume(browser, navigation, handoff) {
+  // 浏览器确认原文档直接离开时，恢复页和它的副本带着同样的快照。
+  if (handoff.navigated === false) return false
   const activation = browser.navigation?.activation
   if (handoff.entryId && activation) {
     if (activation.from?.id === handoff.entryId) return true
     if (activation.entry?.id !== handoff.entryId) return false
     if (navigation?.type === 'reload') return true
-    // 恢复刚关闭的页面，或浏览器确认曾尝试从往返缓存恢复原文档。
-    return activation.navigationType === 'traverse' &&
-      ((!activation.from && !handoff.navigated) || Boolean(navigation?.notRestoredReasons))
+    // 往返缓存未命中时，只有存在原历史条目的诊断信息才允许交接。
+    return activation.navigationType === 'traverse' && Boolean(navigation?.notRestoredReasons)
   }
-  if (navigation?.type === 'reload') return handoff.url === null || browser.location?.href === handoff.url
   const historyLength = browser.history?.length
-  if (navigation?.type !== 'navigate' || !(historyLength > 1) || handoff.url === null) return false
-  // 旧浏览器用来源 URL 或恰好新增一条历史记录来确认直接导航。
-  if (browser.document.referrer) return browser.document.referrer === handoff.url.split('#', 1)[0]
-  return Number.isSafeInteger(handoff.historyLength) && historyLength === handoff.historyLength + 1
+  if (navigation?.type === 'reload') {
+    return handoff.url === null || browser.location?.href === handoff.url ||
+      (navigation.redirectCount > 0 && Number.isSafeInteger(handoff.historyLength) && historyLength === handoff.historyLength)
+  }
+  if (navigation?.type !== 'navigate' || !(historyLength > 1)) return false
+  const referrer = browser.document.referrer
+  if (referrer && referrer === handoff.url?.split('#', 1)[0]) return true
+  // 精简来源策略只留下源地址，和缺失来源的情况一样需要用历史长度确认。
+  const originOnly = browser.location && referrer === `${browser.location.origin}/`
+  return (!referrer || originOnly) && Number.isSafeInteger(handoff.historyLength) &&
+    historyLength === handoff.historyLength + 1
 }
 
 /**
@@ -147,7 +167,9 @@ function canResume(browser, navigation, handoff) {
  * @param {string} id 当前作用域 ID。
  */
 function trackHandoff(browser, id) {
-  const active = `${id}:0`
+  const active = browser.sessionStorage.getItem(handoffKey)
+  if (active?.trimEnd() !== `${id}:0`) return
+  const supportsPageSwap = 'onpageswap' in browser
   let released
   let navigated = false
 
@@ -165,13 +187,21 @@ function trackHandoff(browser, id) {
   browser.addEventListener('pageswap', () => { navigated = true })
   // 已复制出去的快照保留使用中状态。原页离开时才写入来源和离开方式。
   browser.addEventListener('pagehide', (event) => {
-    released = JSON.stringify({
+    const leavingByNavigation = navigated || event.persisted === true
+    if (supportsPageSwap && !leavingByNavigation) return
+    const handoff = {
       id,
       entryId: browser.navigation?.currentEntry?.id ?? null,
       url: browser.location?.href ?? null,
-      navigated: navigated || event.persisted === true,
+      navigated: leavingByNavigation ? true : null,
       historyLength: browser.history?.length ?? null,
-    })
+    }
+    let encoded = JSON.stringify(handoff)
+    // URL 可能在保存数据后变长，先保留必要的历史条目信息。
+    if (encoded.length > active.length) encoded = JSON.stringify({ ...handoff, url: null })
+    // 旧数据若只留下短标记的空间，保留最小的刷新交接信息。
+    if (encoded.length > active.length) encoded = `${id}:1`
+    released = encoded.padEnd(active.length)
     changeMarker(active, released)
   })
   // 从往返缓存恢复时，文档重新成为活跃的持锁方。

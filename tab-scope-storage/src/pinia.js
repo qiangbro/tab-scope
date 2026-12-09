@@ -1,3 +1,5 @@
+import { isReactive, isReadonly, isRef, toRaw } from 'vue'
+
 /**
  * 创建 Pinia 插件，用标签页存储恢复并同步保存各 store 的状态。
  * @param {import('./index.js').TabScopeStorage} storage 用于保存状态的标签页存储。
@@ -17,7 +19,7 @@ export function createTabScopePiniaPlugin(storage) {
         state = null
       }
       if (state && typeof state === 'object' && !Array.isArray(state)) {
-        store.$patch((current) => restoreState(current, state))
+        store.$patch((current) => restoreState(current, state, toRaw(store)))
       }
     }
 
@@ -28,36 +30,46 @@ export function createTabScopePiniaPlugin(storage) {
   }
 }
 
-/** 判断值是否为可原地恢复的普通对象。 */
-function isPlainObject(value) {
-  if (value === null || typeof value !== 'object') return false
-  const prototype = Object.getPrototypeOf(value)
-  return prototype === Object.prototype || prototype === null
+/** 判断响应式字段能否原地接收同类 JSON 数据。 */
+function canRestoreInPlace(current, saved) {
+  if (!isReactive(current) || isReadonly(current) || !Object.isExtensible(current)) return false
+  if (Array.isArray(current)) return Array.isArray(saved)
+  return saved !== null && typeof saved === 'object' && !Array.isArray(saved) &&
+    Object.prototype.toString.call(current) === '[object Object]'
 }
 
 /**
- * 原地恢复同类可扩展对象和数组，保留 Setup Store 持有的响应式引用。
+ * 恢复 ref 的值和响应式容器的内容，并以快照为准删除嵌套字段。
  * @param {Record<string, any> | any[]} current 当前状态。
  * @param {Record<string, any> | any[]} saved 保存的 JSON 状态。
- * @param {boolean} [removeMissing=false] 是否删除快照中没有的字段。顶层保留缺失字段的初始值。
+ * @param {Record<string, any>} [storeFields] store 顶层的原始字段，保留未保存的默认值。
  */
-function restoreState(current, saved, removeMissing = false) {
+function restoreState(current, saved, storeFields) {
   if (Array.isArray(current)) {
     current.length = saved.length
-  } else if (removeMissing) {
+  } else if (!storeFields) {
     for (const name of Object.keys(current)) {
       if (!Object.hasOwn(saved, name)) delete current[name]
     }
   }
 
+  const raw = toRaw(current)
   for (const [name, value] of Object.entries(saved)) {
     if (name === '__proto__') continue
-    const previous = Object.hasOwn(current, name) ? current[name] : undefined
-    const matchingContainers = (Array.isArray(previous) && Array.isArray(value)) ||
-      (isPlainObject(previous) && isPlainObject(value))
-    if (matchingContainers && Object.isExtensible(previous)) {
-      restoreState(previous, value, true)
-    } else {
+    const exists = Object.hasOwn(raw, name)
+    const original = exists ? raw[name] : undefined
+    if (isRef(original)) {
+      if (!isReadonly(original)) original.value = value
+      continue
+    }
+
+    // Setup Store 暴露的响应式代理在底层 state 中可能已经变成原始对象。
+    const field = exists && storeFields && Object.hasOwn(storeFields, name) ? storeFields[name] : original
+    const previous = exists && !storeFields ? current[name] : field
+    if (canRestoreInPlace(previous, value)) {
+      restoreState(previous, value)
+    } else if (!isReactive(field)) {
+      // 普通槽位可以替换。Setup Store 直接持有的代理遇到不兼容的快照值时保留原值。
       current[name] = value
     }
   }

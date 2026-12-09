@@ -52,7 +52,7 @@ function install(storage = createStorage(), locks = createLocks(), type = 'navig
     sessionStorage: storage,
     navigator: { locks },
     crypto: globalThis.crypto,
-    performance: { getEntriesByType: () => [{ type }] },
+    performance: { getEntriesByType: () => [{ type, redirectCount: 0 }] },
     addEventListener: events.addEventListener.bind(events),
     dispatchEvent: events.dispatchEvent.bind(events),
   }
@@ -177,6 +177,73 @@ test('缺少 Navigation API 时允许带 opener 的同源后续导航', async (t
   assert.equal((await next.openTabScopeStorage()).getItem('note'), '保留')
 })
 
+// 旧版浏览器可用增加的历史项识别只发送来源域名的同源链接。
+test('缺少 Navigation API 时允许仅发送源的同源链接跳转', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  window.location = new URL('https://example.test/edit')
+  window.history = { length: 2 }
+  const source = await load()
+  const scope = await source.openTabScopeStorage()
+  scope.setItem('draft', '同源草稿')
+  window.dispatchEvent(new Event('pagehide'))
+
+  install(storage)
+  window.location = new URL('https://example.test/view')
+  window.document.referrer = 'https://example.test/'
+  window.history = { length: 3 }
+  const next = await load()
+  assert.equal((await next.openTabScopeStorage()).getItem('draft'), '同源草稿')
+})
+
+// 浏览器报告同一次刷新经过同源重定向时，URL 变化不应清空草稿。
+test('缺少 Navigation API 时刷新经同源重定向仍恢复数据', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  window.location = new URL('https://example.test/edit')
+  window.history = { length: 2 }
+  const source = await load()
+  const scope = await source.openTabScopeStorage()
+  scope.setItem('draft', '保留')
+  window.dispatchEvent(new Event('pagehide'))
+
+  install(storage, createLocks(), 'reload')
+  window.location = new URL('https://example.test/edit-v2')
+  window.history = { length: 2 }
+  window.performance = { getEntriesByType: () => [{ type: 'reload', redirectCount: 1 }] }
+  const next = await load()
+  assert.equal((await next.openTabScopeStorage()).getItem('draft'), '保留')
+})
+
+// 所有剩余配额被应用占用时，交接仍应保存，不应在刷新时清理已提交记录。
+test('配额已满且地址很长时仍可交接并刷新读回数据', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  const source = await load()
+  const scope = await source.openTabScopeStorage({ namespace: 'draft' })
+  scope.setItem('text', '保存成功')
+
+  const setItem = storage.setItem
+  const quota = [...storage.values.values()].reduce((size, value) => size + value.length, 0)
+  storage.setItem = (key, value) => {
+    const used = [...storage.values.values()].reduce((size, value) => size + value.length, 0)
+    const previousLength = storage.getItem(key)?.length ?? 0
+    if (used - previousLength + String(value).length > quota) throw new DOMException('配额已满', 'QuotaExceededError')
+    setItem(key, value)
+  }
+  const entry = { id: '来源历史 ID' }
+  const location = new URL('https://example.test/' + '长'.repeat(1024))
+  window.location = location
+  window.navigation = { currentEntry: entry }
+  window.dispatchEvent(new Event('pagehide'))
+
+  install(storage, createLocks(), 'reload')
+  window.location = location
+  window.navigation = { currentEntry: entry, activation: { navigationType: 'reload', entry, from: entry } }
+  const next = await load()
+  assert.equal((await next.openTabScopeStorage({ namespace: 'draft' })).getItem('text'), '保存成功')
+})
+
 // 截断的 Unicode 字符串也可用作独立命名空间。
 test('含单独代理项的命名空间可独立写入和恢复', async (t) => {
   t.after(() => { delete globalThis.window })
@@ -227,7 +294,7 @@ test('刷新时兼容没有交接标记的旧版记录', async (t) => {
   storage.setItem(recordKey, JSON.stringify({ id: 'legacy', entries: [['name', '保留']] }))
   const { openTabScopeStorage } = await load()
   assert.equal((await openTabScopeStorage()).getItem('name'), '保留')
-  assert.equal(storage.getItem(handoffKey), 'legacy:0')
+  assert.equal(storage.getItem(handoffKey).trimEnd(), 'legacy:0')
 })
 
 // 验证跨源嵌入页在接触存储前被拒绝。
@@ -268,19 +335,21 @@ test('复制标签页的命名空间从空作用域开始', async (t) => {
   assert.equal(original.getItem('seat'), '1')
 })
 
-// 验证复制后立即关闭原页，副本的快照与原页的恢复记录保持隔离。
-test('原页关闭前产生的副本不会取得旧作用域', async (t) => {
+// 浏览器无法区分恢复页和副本时，两者各自打开空作用域。
+test('直接恢复原页和恢复后再复制都不会取得旧作用域', async (t) => {
   t.after(() => { delete globalThis.window })
   const original = install()
   const entry = { id: '原页历史条目' }
+  window.onpageswap = null
   window.navigation = { currentEntry: entry }
   const sourceModule = await load()
   const source = await sourceModule.openTabScopeStorage({ namespace: 'game' })
   source.setItem('note', '原页数据')
-  const duplicate = createStorage(original.values)
   window.dispatchEvent(new Event('pagehide'))
+  const duplicate = createStorage(original.values)
 
   install(duplicate, createLocks(), 'back_forward')
+  window.navigation = { currentEntry: entry, activation: { navigationType: 'traverse', entry, from: null } }
   const copyModule = await load()
   const copy = await copyModule.openTabScopeStorage({ namespace: 'game' })
   assert.equal(copy.getItem('note'), null)
@@ -289,7 +358,19 @@ test('原页关闭前产生的副本不会取得旧作用域', async (t) => {
   window.navigation = { currentEntry: entry, activation: { navigationType: 'traverse', entry, from: null } }
   const restoredModule = await load()
   const restored = await restoredModule.openTabScopeStorage({ namespace: 'game' })
-  assert.equal(restored.getItem('note'), '原页数据')
+  assert.equal(restored.getItem('note'), null)
+})
+
+// 0.1.3 的旧交接记录已标明直接关闭，刷新刚恢复的副本也不应接手它。
+test('恢复了旧版直接关闭快照后刷新仍从空作用域开始', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const entry = { id: '原页历史条目' }
+  const storage = install(createStorage(), createLocks(), 'reload')
+  window.navigation = { currentEntry: entry, activation: { navigationType: 'reload', entry, from: entry } }
+  storage.setItem(handoffKey, JSON.stringify({ id: 'legacy', entryId: entry.id, url: 'https://example.test/', navigated: false, historyLength: 1 }))
+  storage.setItem(recordKey, JSON.stringify({ id: 'legacy', entries: [['note', '原页数据']] }))
+  const { openTabScopeStorage } = await load()
+  assert.equal((await openTabScopeStorage()).getItem('note'), null)
 })
 
 // 验证清空命名空间只影响当前分区。

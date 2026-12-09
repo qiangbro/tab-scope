@@ -287,9 +287,67 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   const restored = await (await restoredTarget).page()
   await restored.waitForSelector('body[data-ready]')
   assert.deepEqual(await readValues(restored), {
-    ...empty, ...shared(second), history: second, url: second, tabScope: second, session: second,
+    ...empty, ...shared(second), history: second, url: second, session: second,
   })
   await restored.close()
+
+  await t.test('刚恢复的标签页和初始化前的副本都从空作用域开始', async () => {
+    const lazyUrl = new URL('/frame-test.html', url).href
+    const lazy = await browser.newPage()
+    await lazy.goto(lazyUrl)
+    // 此页只在测试显式调用时打开存储，便于复制尚未初始化的恢复页。
+    await lazy.evaluate(async (source) => {
+      const { openTabScopeStorage } = await import(source)
+      const scope = await openTabScopeStorage({ namespace: 'game' })
+      scope.setItem('note', '恢复前的草稿')
+      sessionStorage.setItem('native-restore-check', '浏览器保留的样本')
+    }, libraryPath)
+    await lazy.close()
+    const lazyTarget = browser.waitForTarget((target) => target.type() === 'page' && target.url() === lazyUrl)
+    await driver.evaluate(() => chrome.sessions.restore())
+    const lazyRestored = await (await lazyTarget).page()
+    await lazyRestored.waitForSelector('title')
+    const lazyCopy = await duplicateTab(browser, driver, lazyRestored)
+    await lazyCopy.waitForSelector('title')
+    assert.equal(await lazyCopy.evaluate(() => sessionStorage.getItem('native-restore-check')), '浏览器保留的样本')
+    assert.equal(await readFrameNote(lazyCopy), null)
+    assert.equal(await readFrameNote(lazyRestored), null)
+    await Promise.all([lazyCopy.close(), lazyRestored.close()])
+  })
+
+  await t.test('写满 sessionStorage 后刷新仍保留已保存的数据', async () => {
+    const filled = await browser.newPage()
+    await filled.goto(new URL('/frame-test.html', url).href)
+    try {
+      // 只通过公开 API 写入，找到当前标签页能保存的最大样本。
+      const savedLength = await filled.evaluate(async (source) => {
+        const { openTabScopeStorage } = await import(source)
+        const scope = await openTabScopeStorage({ namespace: 'quota' })
+        scope.setItem('note', '先写入的数据')
+        let low = 0
+        let high = 8 * 1024 * 1024
+        while (high - low > 1) {
+          const next = Math.floor((low + high) / 2)
+          try {
+            scope.setItem('payload', 'x'.repeat(next))
+            low = next
+          } catch (error) {
+            if (error.name !== 'QuotaExceededError') throw error
+            high = next
+          }
+        }
+        return scope.getItem('payload').length
+      }, libraryPath)
+      await filled.reload()
+      assert.deepEqual(await filled.evaluate(async (source) => {
+        const { openTabScopeStorage } = await import(source)
+        const scope = await openTabScopeStorage({ namespace: 'quota' })
+        return [scope.getItem('note'), scope.getItem('payload')?.length]
+      }, libraryPath), ['先写入的数据', savedLength])
+    } finally {
+      await filled.close()
+    }
+  })
 
   const reopened = await openExperiment(browser, url)
   assert.deepEqual(await readValues(reopened), { ...empty, ...shared(second) })
@@ -346,6 +404,20 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   const lastCopy = await duplicateTab(browser, driver, original, true)
   await lastCopy.waitForSelector('body[data-ready]')
   assert.equal((await readValues(lastCopy)).tabScope, null)
+
+  await t.test('清除站点数据后可以重新读写 IndexedDB', async () => {
+    const session = await lastCopy.createCDPSession()
+    try {
+      await session.send('Storage.clearDataForOrigin', { origin: new URL(url).origin, storageTypes: 'indexeddb' })
+    } finally {
+      await session.detach()
+    }
+    await clickButton(lastCopy, 'read')
+    assert.equal((await readValues(lastCopy)).indexedDB, null)
+    await writeSample(lastCopy, second)
+    assert.equal((await readValues(lastCopy)).indexedDB, second)
+  })
+
   await browser.close()
   const restarted = await puppeteer.launch({
     ...(chromePath ? { executablePath: chromePath } : { channel: 'chrome' }),
