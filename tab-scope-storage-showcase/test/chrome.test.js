@@ -125,7 +125,7 @@ async function openDriver(browser, extension) {
   return driver
 }
 
-/** 用 Chrome 的复制标签页功能创建副本，并等待副本初始化。 */
+/** 用 Chrome 的复制标签页功能创建副本。 */
 async function duplicateTab(browser, driver, original, closeSource = false) {
   const url = original.url()
   // 在浏览器中定位刚复制的实验标签页。
@@ -138,9 +138,7 @@ async function duplicateTab(browser, driver, original, closeSource = false) {
     await chrome.tabs.duplicate(tab.id)
     if (closeSource) await chrome.tabs.remove(tab.id)
   }, url, closeSource)
-  const copy = await (await target).page()
-  await copy.waitForSelector('body[data-ready]')
-  return copy
+  return (await target).page()
 }
 
 // 验证 Chrome 不同导航和浏览器上下文下的存储作用域。
@@ -245,9 +243,23 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   const child = await (await childTarget).page()
   await child.waitForSelector('body[data-ready]')
   assert.deepEqual(await readValues(child), { ...empty, ...shared(first), url: first, session: first })
+  // 模拟缺少 Navigation API 的浏览器：仍能在带 opener 的原标签页里继续导航。
+  await child.evaluate(async (source) => {
+    const { openTabScopeStorage } = await import(source)
+    const scope = await openTabScopeStorage({ namespace: 'opener' })
+    scope.setItem('note', '在同一标签页里')
+  }, libraryPath)
+  await child.evaluateOnNewDocument(() => Object.defineProperty(window, 'navigation', { value: undefined }))
+  await child.goto(new URL('/frame-test.html', url).href)
+  assert.equal(await child.evaluate(async (source) => {
+    const { openTabScopeStorage } = await import(source)
+    const scope = await openTabScopeStorage({ namespace: 'opener' })
+    return scope.getItem('note')
+  }, libraryPath), '在同一标签页里')
   await child.close()
 
   const copy = await duplicateTab(browser, driver, original)
+  await copy.waitForSelector('body[data-ready]')
   assert.deepEqual(await readValues(copy), { ...empty, ...shared(first), history: first, url: first, session: first })
 
   await writeSample(copy, second)
@@ -306,7 +318,33 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   assert.equal(await original.evaluate(() => sessionStorage.getItem('native-test')), '保留')
 
   await writeSample(original, second)
+
+  // 复制未调用库的中间页后，副本后退不能消耗原标签页的交接。
+  await original.goto(new URL('/frame-test.html', url).href)
+  const intermediateCopy = await duplicateTab(browser, driver, original)
+  await intermediateCopy.waitForSelector('title')
+  await intermediateCopy.goBack()
+  await intermediateCopy.waitForSelector('body[data-ready]')
+  assert.equal((await readValues(intermediateCopy)).tabScope, null)
+  await original.goBack()
+  await original.waitForSelector('body[data-ready]')
+  assert.equal((await readValues(original)).tabScope, second)
+  await intermediateCopy.close()
+
+  // 跨源中间页的后退没有 NavigationActivation.from，仍不能当成关闭后恢复。
+  await original.goto(new URL('/frame-test.html', otherUrl).href)
+  const crossOriginCopy = await duplicateTab(browser, driver, original)
+  await crossOriginCopy.waitForSelector('title')
+  await crossOriginCopy.goBack()
+  await crossOriginCopy.waitForSelector('body[data-ready]')
+  assert.equal((await readValues(crossOriginCopy)).tabScope, null)
+  await original.goBack()
+  await original.waitForSelector('body[data-ready]')
+  assert.equal((await readValues(original)).tabScope, second)
+  await crossOriginCopy.close()
+
   const lastCopy = await duplicateTab(browser, driver, original, true)
+  await lastCopy.waitForSelector('body[data-ready]')
   assert.equal((await readValues(lastCopy)).tabScope, null)
   await browser.close()
   const restarted = await puppeteer.launch({

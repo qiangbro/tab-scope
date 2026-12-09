@@ -17,12 +17,7 @@ export function createTabScopePiniaPlugin(storage) {
         state = null
       }
       if (state && typeof state === 'object' && !Array.isArray(state)) {
-        // 逐个替换已保存的顶层字段，避免深度合并复活已删除的嵌套键。
-        store.$patch((current) => {
-          for (const [name, value] of Object.entries(state)) {
-            if (name !== '__proto__') current[name] = value
-          }
-        })
+        store.$patch((current) => restoreState(current, state))
       }
     }
 
@@ -30,5 +25,40 @@ export function createTabScopePiniaPlugin(storage) {
     store.$subscribe((_mutation, state) => {
       storage.setItem(key, JSON.stringify(state))
     }, { detached: true, flush: 'sync' })
+  }
+}
+
+/** 判断值是否为可原地恢复的普通对象。 */
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object') return false
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+/**
+ * 原地恢复同类可扩展对象和数组，保留 Setup Store 持有的响应式引用。
+ * @param {Record<string, any> | any[]} current 当前状态。
+ * @param {Record<string, any> | any[]} saved 保存的 JSON 状态。
+ * @param {boolean} [removeMissing=false] 是否删除快照中没有的字段。顶层保留缺失字段的初始值。
+ */
+function restoreState(current, saved, removeMissing = false) {
+  if (Array.isArray(current)) {
+    current.length = saved.length
+  } else if (removeMissing) {
+    for (const name of Object.keys(current)) {
+      if (!Object.hasOwn(saved, name)) delete current[name]
+    }
+  }
+
+  for (const [name, value] of Object.entries(saved)) {
+    if (name === '__proto__') continue
+    const previous = Object.hasOwn(current, name) ? current[name] : undefined
+    const matchingContainers = (Array.isArray(previous) && Array.isArray(value)) ||
+      (isPlainObject(previous) && isPlainObject(value))
+    if (matchingContainers && Object.isExtensible(previous)) {
+      restoreState(previous, value, true)
+    } else {
+      current[name] = value
+    }
   }
 }

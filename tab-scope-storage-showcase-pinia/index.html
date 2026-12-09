@@ -8,6 +8,7 @@
     <style>
       [v-cloak] { display: none; }
       table { border-collapse: collapse; }
+      output[data-state="empty"] { color: #595959; font-style: italic; }
 
       th, td {
         padding: .25rem .5rem;
@@ -208,13 +209,10 @@
           },
         },
         tabScope: {
-          /** 读取 Pinia store 中通过 Tab Scope 恢复的样本。 */
-          async read() { return (await sampleStore).sample },
+          /** 通过 Pinia 插件读取当前已持久化的样本。 */
+          read: () => withSampleStore((store) => store.sample),
           /** 修改 Pinia store 中的样本，由持久化插件同步保存。 */
-          async write(sample) {
-            const store = await sampleStore
-            store.$patch({ sample })
-          },
+          write: (sample) => withSampleStore((store) => store.$patch({ sample })),
         },
         // 取得当前页面的原生 sessionStorage。
         session: webStorage(() => sessionStorage),
@@ -250,6 +248,19 @@
       const pinia = createPinia()
       // 为新建的 Pinia store 提供空样本初始状态。
       const useSample = defineStore('showcase-sample', { state: () => ({ sample: null }) })
+
+      /** 通过插件恢复最新样本，操作结束后释放临时 store 和状态。 */
+      async function withSampleStore(operate) {
+        await sampleStoreReady
+        const store = useSample(pinia)
+        try {
+          return operate(store)
+        } finally {
+          store.$dispose()
+          delete pinia.state.value[store.$id]
+        }
+      }
+
       const app = createApp({
         /** 为 Vue 页面准备输入草稿、对比表数据和操作方法。 */
         setup() {
@@ -282,7 +293,7 @@
                 try {
                   if (change !== undefined) await storage.write(change)
                   const value = await storage.read()
-                  row.text = value ?? '空'
+                  row.text = value ?? '暂无样本'
                   row.state = value === null ? 'empty' : 'value'
                 } catch (error) {
                   row.text = error.message || '存储操作失败'
@@ -310,10 +321,9 @@
         },
       }).use(pinia)
 
-      // 打开 Tab Scope 后安装持久化插件，再创建 Pinia store 以恢复状态。
-      const sampleStore = openTabScopeStorage().then((storage) => {
+      // 打开 Tab Scope 后安装持久化插件，供样本 store 恢复状态。
+      const sampleStoreReady = openTabScopeStorage().then((storage) => {
         pinia.use(createTabScopePiniaPlugin(storage))
-        return useSample(pinia)
       })
       app.mount('#app')
     </script>

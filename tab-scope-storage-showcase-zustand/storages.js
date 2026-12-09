@@ -118,16 +118,14 @@ async function writeFile(value) {
   await stream.close()
 }
 
-let sampleStore
-
-/** 打开并复用由 Tab Scope 持久化的 Zustand 样本 store。 */
-function openSampleStore() {
-  // 为 Zustand 持久化中间件配置 Tab Scope 适配器。
-  return sampleStore ??= openTabScopeStorage().then((tabScopeStorage) => createStore(persist(
+/** 创建 Zustand 样本 store，由持久化中间件从 Tab Scope 恢复最新值。 */
+async function openSampleStore() {
+  const tabScopeStorage = await openTabScopeStorage()
+  return createStore(persist(
     /** 为 Zustand 样本 store 提供空样本初始状态。 */
     () => ({ sample: null }),
     { name: 'showcase-sample', storage: createTabScopeZustandStorage(tabScopeStorage) },
-  )))
+  ))
 }
 
 const storages = {
@@ -218,7 +216,7 @@ export async function compareStorages(change) {
     try {
       if (change !== undefined) await storage.write(change)
       const value = await storage.read()
-      return [id, { state: value === null ? 'empty' : 'value', text: value ?? '空' }]
+      return [id, { state: value === null ? 'empty' : 'value', text: value ?? '暂无样本' }]
     } catch (error) {
       return [id, { state: 'error', text: error.message || '存储操作失败' }]
     }

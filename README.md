@@ -36,14 +36,14 @@ Windows 上一般用 `python` 代替 `python3`。用 Chrome 打开 [快速上手
 Tab Scope 用 `sessionStorage` 保存分区数据，并为每个作用域 ID 申请一把同源独占锁。顶层页面和同源 iframe 共享一次认领。新文档只有在确认可以交接并取得旧锁后，才沿用原作用域。
 
 ```js
-if (record && !openedByAnotherTab && (handoff === `${record.id}:1` || legacyNavigation)) {
+if (previousId !== undefined) {
   // 先消费交接标记，避免等待取锁期间的副本再次使用它。
-  storage.setItem(handoffKey, `${record.id}:0`)
-  if (await claim(locks, record.id, true)) id = record.id
+  storage.setItem(handoffKey, `${previousId}:0`)
+  if (await claim(locks, previousId, true)) id = previousId
 }
 ```
 
-原文档在触发 `pagehide` 时写入交接标记。Chrome 复制活跃标签页时，副本拿到的记录仍标为使用中，即使原页随后关闭，副本也会从空作用域开始。正常刷新或恢复时，浏览器带回已完成交接的记录，新文档可以接过锁。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
+原文档在 `pagehide` 时记录离开前的历史条目。新文档先根据导航信息确认交接，再申请旧锁。Chrome 复制使用中的页面，或复制未初始化本库的中间页再后退时，副本会从空作用域开始。正常刷新和 Chrome 恢复刚关闭的原标签页仍可读回数据。浏览器缺少连续性证据时，新文档会创建空作用域。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
 
 ## Showcase
 

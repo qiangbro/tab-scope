@@ -140,6 +140,61 @@ test('刷新后命名空间恢复原有数据', async (t) => {
   assert.equal(readRecord(storage, `${recordKey}:game`).id, id)
 })
 
+// 默认分区的内容损坏时，其他有效分区仍保留。
+test('默认分区损坏后仍可恢复其他命名空间', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  const source = await load()
+  const game = await source.openTabScopeStorage({ namespace: 'game' })
+  game.setItem('round', '3')
+  const { id } = readRecord(storage, `${recordKey}:game`)
+  storage.setItem(recordKey, '{损坏')
+  window.dispatchEvent(new Event('pagehide'))
+
+  install(storage, createLocks(), 'reload')
+  const restored = await load()
+  assert.equal((await restored.openTabScopeStorage({ namespace: 'game' })).getItem('round'), '3')
+  assert.equal((await restored.openTabScopeStorage()).length, 0)
+  assert.equal(readRecord(storage, recordKey).id, id)
+})
+
+// 没有 Navigation API 时，带有 opener 的旧标签页也能完成同源交接。
+test('缺少 Navigation API 时允许带 opener 的同源后续导航', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  window.location = new URL('https://example.test/edit')
+  window.history = { length: 1 }
+  const source = await load()
+  const scope = await source.openTabScopeStorage()
+  scope.setItem('note', '保留')
+  window.dispatchEvent(new Event('pagehide'))
+
+  install(storage)
+  window.opener = {}
+  window.history = { length: 2 }
+  window.location = new URL('https://example.test/view')
+  const next = await load()
+  assert.equal((await next.openTabScopeStorage()).getItem('note'), '保留')
+})
+
+// 截断的 Unicode 字符串也可用作独立命名空间。
+test('含单独代理项的命名空间可独立写入和恢复', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  const source = await load()
+  const namespace = '😀'.slice(0, 1)
+  const isolated = await source.openTabScopeStorage({ namespace })
+  isolated.setItem('note', '保留')
+  const replacement = await source.openTabScopeStorage({ namespace: '\ufffd' })
+  replacement.setItem('note', '独立值')
+  window.dispatchEvent(new Event('pagehide'))
+
+  install(storage, createLocks(), 'reload')
+  const restored = await load()
+  assert.equal((await restored.openTabScopeStorage({ namespace })).getItem('note'), '保留')
+  assert.equal((await restored.openTabScopeStorage({ namespace: '\ufffd' })).getItem('note'), '独立值')
+})
+
 // 验证独立模块实例能共享当前文档的认领结果和命名空间。
 test('同一文档加载两份模块仍共享存储', async (t) => {
   t.after(() => { delete globalThis.window })
@@ -217,6 +272,8 @@ test('复制标签页的命名空间从空作用域开始', async (t) => {
 test('原页关闭前产生的副本不会取得旧作用域', async (t) => {
   t.after(() => { delete globalThis.window })
   const original = install()
+  const entry = { id: '原页历史条目' }
+  window.navigation = { currentEntry: entry }
   const sourceModule = await load()
   const source = await sourceModule.openTabScopeStorage({ namespace: 'game' })
   source.setItem('note', '原页数据')
@@ -229,6 +286,7 @@ test('原页关闭前产生的副本不会取得旧作用域', async (t) => {
   assert.equal(copy.getItem('note'), null)
 
   install(original, createLocks(), 'back_forward')
+  window.navigation = { currentEntry: entry, activation: { navigationType: 'traverse', entry, from: null } }
   const restoredModule = await load()
   const restored = await restoredModule.openTabScopeStorage({ namespace: 'game' })
   assert.equal(restored.getItem('note'), '原页数据')

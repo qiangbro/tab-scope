@@ -212,4 +212,54 @@ test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { 
   assert.deepEqual(await readValues(copy), {
     ...empty, memory: second, history: second, url: second, window: second, tabScope: second, session: second,
   })
+
+  const tabScopeOutput = 'output[data-storage="tabScope"]'
+  const emptyText = await original.$eval(tabScopeOutput, (output) => output.textContent)
+  await original.bringToFront()
+  await original.evaluate(() => {
+    const frame = document.createElement('iframe')
+    frame.src = location.pathname
+    document.body.append(frame)
+  })
+  const frame = await (await original.waitForSelector('iframe')).contentFrame()
+  await frame.waitForSelector('main[data-ready]')
+  await frame.locator('#sample').fill('空')
+  await frame.locator('#save').click()
+  await frame.waitForSelector('#save:enabled')
+
+  await t.test('区分样本文字「空」与未写入', async () => {
+    assert.notEqual(emptyText, '空')
+    assert.equal((await readValues(frame)).tabScope, '空')
+  })
+  await t.test('重新读取能看到同源 iframe 写入的样本', async () => {
+    await clickButton(original, 'read')
+    assert.equal((await readValues(original)).tabScope, '空')
+  })
+
+  await t.test('重新读取不会显示配额超限导致保存失败的草稿', async () => {
+    // 用独立测试键填满当前标签页的会话存储，触发真实的配额错误。
+    await original.evaluate(() => {
+      let accepted = 0
+      let rejected = 8 * 1024 * 1024
+      while (rejected - accepted > 1) {
+        const size = Math.floor((accepted + rejected) / 2)
+        try {
+          sessionStorage.setItem('quota-test', 'x'.repeat(size))
+          accepted = size
+        } catch (error) {
+          if (error.name !== 'QuotaExceededError') throw error
+          rejected = size
+        }
+      }
+    })
+
+    try {
+      await writeSample(original, '未保存的新样本')
+      assert.equal(await original.$eval(tabScopeOutput, (output) => output.dataset.state), 'error')
+      await clickButton(original, 'read')
+      assert.equal((await readValues(original)).tabScope, '空')
+    } finally {
+      await original.evaluate(() => sessionStorage.removeItem('quota-test'))
+    }
+  })
 })

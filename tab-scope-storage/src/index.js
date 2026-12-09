@@ -70,7 +70,7 @@ function getHostWindow() {
 
 /**
  * 尝试认领旧作用域，取锁失败时生成新的 ID 并写入空的默认记录。
- * 默认记录同时是默认分区的数据记录，也是各分区用来发现作用域 ID 的锚点。
+ * 从交接标记读取作用域 ID，默认分区只在迁移早期格式时用于查找 ID。
  * @param {Window} browser 当前标签页的顶层窗口。
  * @returns {Promise<string>} 当前文档认领到的作用域 ID。
  */
@@ -79,19 +79,19 @@ async function claimScope(browser) {
   if (!locks) throw new Error('Tab Scope 需要支持 Web Locks 的安全上下文（HTTPS 或 localhost）。')
 
   const storage = browser.sessionStorage
-  const type = browser.performance.getEntriesByType('navigation')[0]?.type
-  const record = readRecord(storage.getItem(recordKey))
-  const handoff = storage.getItem(handoffKey)
-  // 旧版记录没有交接标记，首次刷新或有明确历史来源的往返可以迁移。
-  const legacyNavigation = handoff === null &&
-    (type === 'reload' || (type === 'back_forward' && browser.navigation?.activation?.from))
-  const openedByAnotherTab = type === 'navigate' && browser.opener && !browser.navigation?.activation?.from
+  const navigation = browser.performance.getEntriesByType('navigation')[0]
+  const marker = storage.getItem(handoffKey)
+  const handoff = readHandoff(marker)
+  let previousId
+  if (handoff && canResume(browser, navigation, handoff)) previousId = handoff.id
+  // 没有交接标记的早期版本仍可在普通刷新时迁移。
+  if (marker === null && navigation?.type === 'reload') previousId = readRecord(storage.getItem(recordKey))?.id
 
   let id
-  if (record && !openedByAnotherTab && (handoff === `${record.id}:1` || legacyNavigation)) {
+  if (previousId !== undefined) {
     // 先消费交接标记，避免等待取锁期间的副本再次使用它。
-    storage.setItem(handoffKey, `${record.id}:0`)
-    if (await claim(locks, record.id, true)) id = record.id
+    storage.setItem(handoffKey, `${previousId}:0`)
+    if (await claim(locks, previousId, true)) id = previousId
   }
   if (id === undefined) {
     id = browser.crypto.randomUUID()
@@ -105,6 +105,42 @@ async function claimScope(browser) {
   return id
 }
 
+/** 读取已交接的作用域和离开前的文档信息，兼容旧版的释放标记。 */
+function readHandoff(raw) {
+  if (raw?.endsWith(':1')) return { id: raw.slice(0, -2), entryId: null, url: null }
+  if (!raw?.startsWith('{')) return null
+  try {
+    const { id, entryId, url, navigated, historyLength } = JSON.parse(raw)
+    if (typeof id === 'string' && (entryId === null || typeof entryId === 'string') &&
+      (url === null || typeof url === 'string') && typeof navigated === 'boolean' &&
+      (historyLength === null || Number.isSafeInteger(historyLength))) {
+      return { id, entryId, url, navigated, historyLength }
+    }
+  } catch {
+    // 损坏的交接标记按无法确认处理。
+  }
+  return null
+}
+
+/** 根据浏览器提供的导航信号，判断当前文档能否接收这次交接。 */
+function canResume(browser, navigation, handoff) {
+  const activation = browser.navigation?.activation
+  if (handoff.entryId && activation) {
+    if (activation.from?.id === handoff.entryId) return true
+    if (activation.entry?.id !== handoff.entryId) return false
+    if (navigation?.type === 'reload') return true
+    // 恢复刚关闭的页面，或浏览器确认曾尝试从往返缓存恢复原文档。
+    return activation.navigationType === 'traverse' &&
+      ((!activation.from && !handoff.navigated) || Boolean(navigation?.notRestoredReasons))
+  }
+  if (navigation?.type === 'reload') return handoff.url === null || browser.location?.href === handoff.url
+  const historyLength = browser.history?.length
+  if (navigation?.type !== 'navigate' || !(historyLength > 1) || handoff.url === null) return false
+  // 旧浏览器用来源 URL 或恰好新增一条历史记录来确认直接导航。
+  if (browser.document.referrer) return browser.document.referrer === handoff.url.split('#', 1)[0]
+  return Number.isSafeInteger(handoff.historyLength) && historyLength === handoff.historyLength + 1
+}
+
 /**
  * 在页面离开时标记可交接的作用域，往返缓存中的旧文档回来时重新标记为使用中。
  * @param {Window} browser 当前标签页的顶层窗口。
@@ -112,7 +148,8 @@ async function claimScope(browser) {
  */
 function trackHandoff(browser, id) {
   const active = `${id}:0`
-  const released = `${id}:1`
+  let released
+  let navigated = false
 
   /** 只更新属于当前作用域的标记。浏览器拒绝访问时按未交接处理。 */
   function changeMarker(previous, next) {
@@ -124,11 +161,25 @@ function trackHandoff(browser, id) {
     }
   }
 
-  // Chrome 关闭时保存原页更新后的标记，已复制出去的记录保留使用中状态。
-  browser.addEventListener('pagehide', () => changeMarker(active, released))
+  // pageswap 在跨文档导航时触发，Chrome 直接关闭标签页时只触发 pagehide。
+  browser.addEventListener('pageswap', () => { navigated = true })
+  // 已复制出去的快照保留使用中状态。原页离开时才写入来源和离开方式。
+  browser.addEventListener('pagehide', (event) => {
+    released = JSON.stringify({
+      id,
+      entryId: browser.navigation?.currentEntry?.id ?? null,
+      url: browser.location?.href ?? null,
+      navigated: navigated || event.persisted === true,
+      historyLength: browser.history?.length ?? null,
+    })
+    changeMarker(active, released)
+  })
   // 从往返缓存恢复时，文档重新成为活跃的持锁方。
   browser.addEventListener('pageshow', (event) => {
-    if (event.persisted) changeMarker(released, active)
+    if (event.persisted) {
+      changeMarker(released, active)
+      navigated = false
+    }
   })
 }
 
@@ -156,7 +207,14 @@ function cleanRecords(storage, id) {
  * @returns {string} 当前命名空间的 sessionStorage 记录键。
  */
 function partitionKey(namespace) {
-  return namespace ? `${recordKey}:${encodeURIComponent(namespace)}` : recordKey
+  if (!namespace) return recordKey
+  try {
+    return `${recordKey}:${encodeURIComponent(namespace)}`
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error
+    // JSON 保留单独的 UTF-16 代理项。额外的冒号使后备编码和已有键不重叠。
+    return `${recordKey}::${JSON.stringify(namespace)}`
+  }
 }
 
 /**

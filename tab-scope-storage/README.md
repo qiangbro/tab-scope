@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 刷新 | 保留 | 保留 |
 | 复制标签页 | 复制数据 | 空 |
-| 恢复已关闭的标签页 | 恢复 | 恢复 |
+| Chrome 恢复已关闭的标签页 | 恢复 | 能确认交接时恢复 |
 | 同源新开 | 空 | 空 |
 
 通过原页 `window.open()` 打开的新页可能带入 `sessionStorage` 副本。Tab Scope 结合交接标记、导航信息和独占锁来建立新作用域。
@@ -54,7 +54,7 @@ battle.setItem('round', '3')
 
 参数必须是对象。省略 `namespace` 或传入空字符串时使用默认分区，与旧版行为一致。同一标签页的所有命名空间共享同一个作用域 ID 和锁。每个命名空间内的多个键共用一条记录，高频写入的大体积数据可以放进独立命名空间。
 
-启动认领作用域时，库会自动清理当前标签页里不属于当前作用域 ID 的遗留分区（例如复制标签页、旧作用域或损坏数据留下的记录）；当前作用域内写入过的命名空间会一直保留到标签页关闭，应用自己的 `sessionStorage` 键不受影响。
+启动认领作用域时，库会自动清理当前标签页里不属于当前作用域 ID 的遗留分区（例如复制标签页、旧作用域或损坏数据留下的记录）。能确认同一作用域时，各独立分区继续保留。应用自己的 `sessionStorage` 键不受影响。
 
 ## API
 
@@ -70,15 +70,15 @@ battle.setItem('round', '3')
 
 ## 核心原理
 
-`sessionStorage` 为每个命名空间保存一条 `{ id, entries }` 记录：默认分区的键是 `tab-scope-storage:v1`，命名空间 `name` 的键是 `tab-scope-storage:v1:<encodeURIComponent(name)>`。`id` 标识作用域，由所有分区共享，默认分区的记录同时充当作用域锚点；`entries` 保存该分区的键值。两个同源文档如果都尝试沿用同一个 ID，就会竞争同一把独占锁 `tab-scope-storage:v1:<id>`。Tab Scope 只在当前文档取得这把锁后才沿用旧记录。
+`sessionStorage` 为每个命名空间保存一条 `{ id, entries }` 记录。默认分区的键是 `tab-scope-storage:v1`，其他分区会在该前缀后追加编码后的命名空间。交接标记单独保存作用域 ID，因此默认分区损坏时，已确认同一作用域的其他分区仍可恢复。两个同源文档尝试沿用同一个 ID 时，会竞争同一把独占锁 `tab-scope-storage:v1:<id>`。
 
 记录键和锁名中的 `v1` 是格式版本。记录内容属于内部实现，请只通过本库 API 读写，不要直接操作 `sessionStorage` 中的记录。
 
 ### 选择作用域
 
-顶层文档持锁时，`tab-scope-storage:handoff:v1` 中的标记为 `<id>:0`。原文档触发 `pagehide` 时将它改为 `<id>:1`，允许下一份文档申请旧锁。已复制出去的数据仍带着复制时的标记。取得交接资格的文档在等待旧锁之前会消费标记，避免另一份副本再次使用它。
+顶层文档持锁时，`tab-scope-storage:handoff:v1` 的值是 `<id>:0`。原文档触发 `pagehide` 时会记录来源的历史条目、URL 和离开方式。Chrome 的 `pageswap` 能帮助区分页面导航和直接关闭。接收方验证浏览器提供的历史信息，通过后先把标记改回使用中，再申请旧锁。 [页面切换事件](https://developer.mozilla.org/en-US/docs/Web/API/Window/pageswap_event)
 
-首次升级时，普通刷新和来源明确的历史往返可以迁移没有交接标记的旧版记录。浏览器强制退出时可能跳过 `pagehide`，见[页面生命周期说明](https://developer.mozilla.org/en-US/docs/Web/API/Window/pagehide_event)及[异常情况](#异常情况)。
+普通刷新可迁移没有交接标记的旧记录，以及只保存了释放状态的旧版标记。缺少 Navigation Activation 的浏览器会用同源来源 URL 或新增的历史记录确认普通导航。经过未初始化本库的页面后再返回时，如果浏览器无法确认文档连续性，会创建空作用域。
 
 ```js
 async function claimScope(browser) {
@@ -86,19 +86,19 @@ async function claimScope(browser) {
   if (!locks) throw new Error('Tab Scope 需要支持 Web Locks 的安全上下文（HTTPS 或 localhost）。')
 
   const storage = browser.sessionStorage
-  const type = browser.performance.getEntriesByType('navigation')[0]?.type
-  const record = readRecord(storage.getItem(recordKey))
-  const handoff = storage.getItem(handoffKey)
-  // 旧版记录没有交接标记，首次刷新或有明确历史来源的往返可以迁移。
-  const legacyNavigation = handoff === null &&
-    (type === 'reload' || (type === 'back_forward' && browser.navigation?.activation?.from))
-  const openedByAnotherTab = type === 'navigate' && browser.opener && !browser.navigation?.activation?.from
+  const navigation = browser.performance.getEntriesByType('navigation')[0]
+  const marker = storage.getItem(handoffKey)
+  const handoff = readHandoff(marker)
+  let previousId
+  if (handoff && canResume(browser, navigation, handoff)) previousId = handoff.id
+  // 没有交接标记的早期版本仍可在普通刷新时迁移。
+  if (marker === null && navigation?.type === 'reload') previousId = readRecord(storage.getItem(recordKey))?.id
 
   let id
-  if (record && !openedByAnotherTab && (handoff === `${record.id}:1` || legacyNavigation)) {
+  if (previousId !== undefined) {
     // 先消费交接标记，避免等待取锁期间的副本再次使用它。
-    storage.setItem(handoffKey, `${record.id}:0`)
-    if (await claim(locks, record.id, true)) id = record.id
+    storage.setItem(handoffKey, `${previousId}:0`)
+    if (await claim(locks, previousId, true)) id = previousId
   }
   if (id === undefined) {
     id = browser.crypto.randomUUID()
@@ -110,6 +110,24 @@ async function claimScope(browser) {
   // 启动时顺带清理其他作用域留下的分区，避免 sessionStorage 累积过期记录。
   cleanRecords(storage, id)
   return id
+}
+
+function canResume(browser, navigation, handoff) {
+  const activation = browser.navigation?.activation
+  if (handoff.entryId && activation) {
+    if (activation.from?.id === handoff.entryId) return true
+    if (activation.entry?.id !== handoff.entryId) return false
+    if (navigation?.type === 'reload') return true
+    // 恢复刚关闭的页面，或浏览器确认曾尝试从往返缓存恢复原文档。
+    return activation.navigationType === 'traverse' &&
+      ((!activation.from && !handoff.navigated) || Boolean(navigation?.notRestoredReasons))
+  }
+  if (navigation?.type === 'reload') return handoff.url === null || browser.location?.href === handoff.url
+  const historyLength = browser.history?.length
+  if (navigation?.type !== 'navigate' || !(historyLength > 1) || handoff.url === null) return false
+  // 旧浏览器用来源 URL 或恰好新增一条历史记录来确认直接导航。
+  if (browser.document.referrer) return browser.document.referrer === handoff.url.split('#', 1)[0]
+  return Number.isSafeInteger(handoff.historyLength) && historyLength === handoff.historyLength + 1
 }
 ```
 
@@ -133,11 +151,6 @@ function cleanRecords(storage, id) {
 认领完成后，按命名空间打开各自的记录。记录里的 ID 与当前作用域不符时按空分区处理，并立即用当前 ID 覆盖原记录；写入时也只重写当前分区的记录：
 
 ```js
-/** 默认分区沿用 v1 记录键，命名空间分区追加编码后的名称。 */
-function partitionKey(namespace) {
-  return namespace ? `${recordKey}:${encodeURIComponent(namespace)}` : recordKey
-}
-
 async function open(browser, scopeOpening, namespace) {
   const id = await scopeOpening
   const storage = browser.sessionStorage
@@ -156,7 +169,7 @@ async function open(browser, scopeOpening, namespace) {
 假设原页已经认领 ID `abc`，并持有独占锁 `tab-scope-storage:v1:abc`。
 
 - **复制或新开页面时带入副本。** 副本里的 `abc` 若仍标记为使用中，新页就生成自己的 ID。原页随后关闭，只会更新原标签页的交接标记。
-- **原页刷新或历史往返。** 新文档读到 `abc` 和完成交接的标记，最多等待 350 毫秒让旧文档释放锁。拿到锁后沿用原数据，超时则改用新的 ID。
+- **原页刷新或历史往返。** 新文档确认能接收 `abc` 后，最多等待 350 毫秒让旧文档释放锁。拿到锁后沿用原数据，超时则改用新的 ID。
 - **Chrome 恢复已关闭的标签页。** 正常关闭时原文档写入交接标记并释放锁。恢复页带回标记后，可以取得原来的锁和数据。
 
 `claim()` 的外层 Promise 通过 `resolve(lock !== null)` 告诉初始化流程是否拿到了锁。取得锁时，锁回调另返回一个始终挂起的 Promise，浏览器因此持续持锁，直到文档卸载。详见 [Web Locks 的请求选项和回调](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)。
@@ -198,6 +211,7 @@ function claim(locks, id, waitsForRelease = false) {
 | 分区记录的作用域 ID 与当前作用域不符，例如复制标签页带入的副本 | 按空分区处理，并用当前作用域的 ID 覆盖该记录。 |
 | 当前标签页存在其他作用域遗留的分区记录，例如复制标签页、旧作用域或损坏数据 | 初始化认领作用域后自动删除这些记录，只保留当前作用域 ID 的分区；应用自己的 `sessionStorage` 键不受影响。 |
 | 原页退出时没有写入交接标记，或浏览器没有恢复该标记 | 创建空作用域。浏览器崩溃、移动端强制退出，或者所有调用本库的 iframe 被移除且顶层文档从未调用本库时，都可能出现这种情况。 |
+| 从未初始化本库的中间页返回，浏览器也无法确认这是原标签页 | 创建空作用域。需要在这些页面之间保留数据的应用可以在每一页初始化本库。 |
 | 已确认交接，但等待旧锁超过 350 毫秒 | 创建空作用域，并用新记录替换当前标签页的旧记录。 |
 | 跨源 iframe、Web Locks 不可用、`sessionStorage` 访问被拒绝、锁请求报错或无法认领新锁 | `openTabScopeStorage()` 返回的 Promise 会拒绝。 |
 | 初始化时无法写入新记录，例如存储配额已满 | 初始化抛出对应的写入错误。 |
@@ -216,7 +230,7 @@ const pinia = createPinia().use(createTabScopePiniaPlugin(tabScopeStorage))
 app.use(pinia)
 ```
 
-安装插件后，每个 store 按 `$id` 保存 JSON 状态。恢复时逐个替换快照里存在的顶层字段，保持嵌套对象的已保存内容。快照里缺少的顶层字段沿用 store 的初始值。应在首次创建 store 前安装插件。
+安装插件后，每个 store 按 `$id` 保存 JSON 状态。恢复时，可原地更新的对象和数组保留原有响应式引用，字段内容以快照为准。快照里缺少的顶层字段沿用 store 的初始值。应在首次创建 store 前安装插件。
 
 ## Zustand
 
