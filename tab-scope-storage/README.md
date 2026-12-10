@@ -72,9 +72,9 @@ battle.setItem('round', '3')
 
 ## 核心原理
 
-`sessionStorage` 用 `tab-scope-storage:scope-id` 单独保存当前作用域 ID，默认分区损坏时仍可恢复同一 ID 下的其他分区。每个分区保存一条 `{ id, entries }` 记录，键由 `tab-scope-storage:partition:` 和 JSON 编码的命名空间组成。使用此前存储格式的页面切换到当前版本后，从空状态开始。
+`v1` 是当前内部存储格式的版本标记。`sessionStorage` 用 `tab-scope-storage:scope-id:v1` 单独保存当前作用域 ID，默认分区损坏时仍可恢复同一 ID 下的其他分区。每个分区保存一条 `{ id, entries }` 记录，键由 `tab-scope-storage:partition:v1:` 和 JSON 编码的命名空间组成。使用此前存储格式的页面切换到当前版本后，从空状态开始。
 
-页面初始化时，使用 `ifAvailable` 尝试获取独占锁 `tab-scope-storage:scope:<id>`。拿到锁就保留该 ID 的分区。缺少 ID 或锁已被占用时，生成新 ID 并取得新锁，再清理该标签页中属于其他作用域的分区。两个恢复页带着同一个 ID 同时打开时，先拿到旧锁的页面保留快照，其余页面各自开始新的作用域。各自带着不同 ID 的页面可以同时恢复自己的数据。
+页面初始化时，使用 `ifAvailable` 尝试获取独占锁 `tab-scope-storage:scope:v1:<id>`。拿到锁就保留该 ID 的分区。缺少 ID 或锁已被占用时，生成新 ID 并取得新锁，再清理该标签页中属于其他作用域的分区。两个恢复页带着同一个 ID 同时打开时，先拿到旧锁的页面保留快照，其余页面各自开始新的作用域。各自带着不同 ID 的页面可以同时恢复自己的数据。
 
 锁回调返回一个持续挂起的 Promise，浏览器在文档卸载时释放这把锁。应用通过存储 API 读写数据。 [Web Locks 请求选项](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)
 

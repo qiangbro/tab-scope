@@ -185,7 +185,7 @@ test('Chrome Zustand 演示：适配器持久化、刷新、复制与清空', { 
   assert.deepEqual(await readValues(original), Object.fromEntries(Object.keys(empty).map((key) => [key, first])))
   // 从底层作用域记录中取出 Zustand 适配器的原始数据。
   const stored = await original.evaluate((key) => {
-    const record = JSON.parse(sessionStorage.getItem('tab-scope-storage:v1'))
+    const record = JSON.parse(sessionStorage.getItem('tab-scope-storage:partition:v1:""'))
     return new Map(record.entries).get(key)
   }, 'zustand:showcase-sample')
   assert.ok(stored, '样本由对应的 Tab Scope 适配器写入')

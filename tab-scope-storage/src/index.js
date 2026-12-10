@@ -1,6 +1,7 @@
-const scopeIdKey = 'tab-scope-storage:scope-id'
-const partitionPrefix = 'tab-scope-storage:partition:'
-const contextKey = Symbol.for('tab-scope-storage:context')
+const formatVersion = 'v1'
+const scopeIdKey = `tab-scope-storage:scope-id:${formatVersion}`
+const partitionPrefix = `tab-scope-storage:partition:${formatVersion}:`
+const contextKey = Symbol.for(`tab-scope-storage:context:${formatVersion}`)
 
 /**
  * 获取指定命名空间的标签页存储，顶层文档和同源 iframe 共享初始化结果。
@@ -147,7 +148,7 @@ function readRecord(raw) {
  */
 function claim(locks, id) {
   return new Promise((resolve, reject) => {
-    locks.request(`tab-scope-storage:scope:${id}`, { ifAvailable: true }, (lock) => {
+    locks.request(`tab-scope-storage:scope:${formatVersion}:${id}`, { ifAvailable: true }, (lock) => {
       resolve(lock !== null)
       // 保持 Promise 挂起，锁由浏览器在文档卸载时释放。
       if (lock) return new Promise(() => {})

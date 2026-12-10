@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-const recordKey = 'tab-scope-storage:v1'
-const scopeIdKey = 'tab-scope-storage:handoff:v1'
+const recordKey = 'tab-scope-storage:partition:v1:""'
+const gameRecordKey = 'tab-scope-storage:partition:v1:"game"'
+const leftRecordKey = 'tab-scope-storage:partition:v1:"left"'
+const scopeIdKey = 'tab-scope-storage:scope-id:v1'
 let moduleVersion = 0
 
 /** 用独立的查询串加载库模块，让每个用例拥有全新的初始化缓存。 */
@@ -29,7 +31,8 @@ function createStorage(records = []) {
 }
 
 /** 模拟 Web Locks：held 中的锁名视为已被其他文档占用。 */
-function createLocks(held = new Set()) {
+function createLocks() {
+  const held = new Set()
   return {
     /** 尝试取独占锁，被占用时返回 null。 */
     request(name, options, callback) {
@@ -52,8 +55,7 @@ function readRecord(storage, key) {
   return JSON.parse(storage.getItem(key))
 }
 
-// 验证默认命名空间仍使用 v1 数据键，作用域 ID 单独保存。
-test('默认命名空间沿用 tab-scope-storage:v1 记录', async (t) => {
+test('默认分区与作用域 ID 分别使用 v1 存储键', async (t) => {
   t.after(() => { delete globalThis.window })
   const storage = install()
   const { openTabScopeStorage } = await load()
@@ -61,8 +63,10 @@ test('默认命名空间沿用 tab-scope-storage:v1 记录', async (t) => {
   const tabScopeStorage = await openTabScopeStorage()
   tabScopeStorage.setItem('name', '新玩家')
 
-  assert.equal(storage.getItem(scopeIdKey), readRecord(storage, recordKey).id)
-  assert.deepEqual(readRecord(storage, recordKey).entries, [['name', '新玩家']])
+  const record = readRecord(storage, recordKey)
+  assert.ok(record)
+  assert.equal(storage.getItem(scopeIdKey), record.id)
+  assert.deepEqual(record.entries, [['name', '新玩家']])
 })
 
 // 验证不同命名空间写入各自的记录，互不影响。
@@ -80,15 +84,15 @@ test('命名空间写入独立记录并隔离数据', async (t) => {
 
   // 写入命名空间不会重写默认分区的记录。
   assert.equal(storage.getItem(recordKey), defaultRaw)
-  assert.deepEqual(readRecord(storage, `${recordKey}:game`).entries, [['shared', '游戏']])
+  assert.deepEqual(readRecord(storage, gameRecordKey).entries, [['shared', '游戏']])
   assert.equal(game.getItem('shared'), '游戏')
   assert.equal(plain.getItem('shared'), '默认')
   // 各分区共享同一个作用域 ID。
-  assert.equal(readRecord(storage, `${recordKey}:game`).id, readRecord(storage, recordKey).id)
+  assert.equal(readRecord(storage, gameRecordKey).id, readRecord(storage, recordKey).id)
 
   const encoded = await openTabScopeStorage({ namespace: '对局 1' })
   encoded.setItem('round', '3')
-  assert.ok(storage.values.has(`${recordKey}:${encodeURIComponent('对局 1')}`))
+  assert.deepEqual(readRecord(storage, 'tab-scope-storage:partition:v1:"对局 1"').entries, [['round', '3']])
 })
 
 // 验证同一命名空间重复调用返回同一个存储对象。
@@ -113,7 +117,7 @@ test('刷新后命名空间恢复原有数据', async (t) => {
   first.setItem('level', '3')
   const left = await firstModule.openTabScopeStorage({ namespace: 'left' })
   left.setItem('note', '保留')
-  const { id } = readRecord(storage, `${recordKey}:game`)
+  const { id } = readRecord(storage, gameRecordKey)
 
   // 旧文档随卸载释放锁。
   install(storage)
@@ -124,7 +128,7 @@ test('刷新后命名空间恢复原有数据', async (t) => {
   assert.equal(second.getItem('level'), '3')
   // 同一作用域的其他分区不会被启动清理误删。
   assert.equal(secondLeft.getItem('note'), '保留')
-  assert.equal(readRecord(storage, `${recordKey}:game`).id, id)
+  assert.equal(readRecord(storage, gameRecordKey).id, id)
 })
 
 // 默认分区的内容损坏时，其他有效分区仍保留。
@@ -134,7 +138,7 @@ test('默认分区损坏后仍可恢复其他命名空间', async (t) => {
   const source = await load()
   const game = await source.openTabScopeStorage({ namespace: 'game' })
   game.setItem('round', '3')
-  const { id } = readRecord(storage, `${recordKey}:game`)
+  const { id } = readRecord(storage, gameRecordKey)
   storage.setItem(recordKey, '{损坏')
 
   install(storage)
@@ -199,7 +203,9 @@ test('同一文档加载两份模块仍共享存储', async (t) => {
 test('底层记录的键和值必须都是字符串', async (t) => {
   t.after(() => { delete globalThis.window })
   const storage = install()
-  storage.setItem(recordKey, JSON.stringify({ id: 'legacy', entries: [['name', 123], [77, 'value']] }))
+  const id = crypto.randomUUID()
+  storage.setItem(scopeIdKey, id)
+  storage.setItem(recordKey, JSON.stringify({ id, entries: [['name', 123], [77, 'value']] }))
   const { openTabScopeStorage } = await load()
   const scope = await openTabScopeStorage()
   assert.equal(scope.getItem('name'), null)
@@ -234,19 +240,20 @@ test('与顶层窗口不同源时拒绝初始化', async (t) => {
 // 验证复制标签页取不到旧锁时，命名空间从空作用域开始。
 test('复制标签页的命名空间从空作用域开始', async (t) => {
   t.after(() => { delete globalThis.window })
-  const storage = install()
+  const locks = createLocks()
+  const storage = install(createStorage(), locks)
   const { openTabScopeStorage } = await load()
   const original = await openTabScopeStorage({ namespace: 'game' })
   original.setItem('seat', '1')
-  const { id } = readRecord(storage, `${recordKey}:game`)
+  const { id } = readRecord(storage, gameRecordKey)
 
   // 副本复制了同一份 sessionStorage，但原页仍持有作用域锁。
-  const duplicate = install(createStorage(storage.values), createLocks(new Set([`${recordKey}:${id}`])))
+  const duplicate = install(createStorage(storage.values), locks)
   const copyModule = await load()
   const copy = await copyModule.openTabScopeStorage({ namespace: 'game' })
 
   assert.equal(copy.length, 0)
-  const record = readRecord(duplicate, `${recordKey}:game`)
+  const record = readRecord(duplicate, gameRecordKey)
   assert.notEqual(record.id, id)
   assert.deepEqual(record.entries, [])
   // 原页内存中的数据不受副本覆盖记录的影响。
@@ -258,7 +265,7 @@ test('多个恢复页持有同一份快照时，只有拿到旧锁的页面保�
   const original = install()
   const source = await (await load()).openTabScopeStorage({ namespace: 'game' })
   source.setItem('note', '原页数据')
-  const { id } = readRecord(original, `${recordKey}:game`)
+  const { id } = readRecord(original, gameRecordKey)
   const locks = createLocks()
   const { openTabScopeStorage } = await load()
 
@@ -270,8 +277,8 @@ test('多个恢复页持有同一份快照时，只有拿到旧锁的页面保�
   const scopes = await Promise.all(openings)
 
   assert.deepEqual(scopes.map((scope) => scope.getItem('note')), ['原页数据', null])
-  assert.equal(readRecord(snapshots[0], `${recordKey}:game`).id, id)
-  assert.notEqual(readRecord(snapshots[1], `${recordKey}:game`).id, id)
+  assert.equal(readRecord(snapshots[0], gameRecordKey).id, id)
+  assert.notEqual(readRecord(snapshots[1], gameRecordKey).id, id)
 })
 
 test('旧版交接标记和对应分区从空状态开始', async (t) => {
@@ -301,33 +308,35 @@ test('clear 只清空当前命名空间', async (t) => {
 
   assert.equal(game.length, 0)
   assert.equal(plain.getItem('name'), '默认')
-  assert.deepEqual(readRecord(storage, `${recordKey}:game`).entries, [])
+  assert.deepEqual(readRecord(storage, gameRecordKey).entries, [])
 })
 
 // 验证启动时清理其他作用域遗留的分区和损坏记录。
 test('启动时清理其他作用域遗留的分区', async (t) => {
   t.after(() => { delete globalThis.window })
-  const storage = install()
+  const locks = createLocks()
+  const storage = install(createStorage(), locks)
   const { openTabScopeStorage } = await load()
   const original = await openTabScopeStorage({ namespace: 'game' })
   original.setItem('seat', '1')
   const stale = await openTabScopeStorage({ namespace: 'left' })
   stale.setItem('note', '旧数据')
-  const { id } = readRecord(storage, `${recordKey}:game`)
-  storage.values.set(`${recordKey}:broken`, '{损坏')
+  const { id } = readRecord(storage, gameRecordKey)
+  const brokenRecordKey = 'tab-scope-storage:partition:v1:"broken"'
+  storage.values.set(brokenRecordKey, '{损坏')
   storage.values.set('native-test', '保留')
 
   // 副本复制了同一份 sessionStorage，但原页仍持有作用域锁。
-  const duplicate = install(createStorage(storage.values), createLocks(new Set([`${recordKey}:${id}`])))
+  const duplicate = install(createStorage(storage.values), locks)
   const copyModule = await load()
   const copy = await copyModule.openTabScopeStorage({ namespace: 'game' })
 
   assert.equal(copy.length, 0)
   // 其他作用域的遗留分区和损坏记录会被删掉，应用自己的键保留。
-  assert.equal(duplicate.getItem(`${recordKey}:left`), null)
-  assert.equal(duplicate.getItem(`${recordKey}:broken`), null)
+  assert.equal(duplicate.getItem(leftRecordKey), null)
+  assert.equal(duplicate.getItem(brokenRecordKey), null)
   assert.equal(duplicate.getItem('native-test'), '保留')
-  assert.equal(readRecord(storage, `${recordKey}:left`).id, id)
+  assert.equal(readRecord(storage, leftRecordKey).id, id)
 })
 
 // 验证参数必须是对象，namespace 必须是字符串。
@@ -336,7 +345,7 @@ test('非法参数同步抛出 TypeError', async (t) => {
   install()
   const { openTabScopeStorage } = await load()
 
-  assert.throws(() => openTabScopeStorage('legacy'), TypeError)
+  assert.throws(() => openTabScopeStorage('game'), TypeError)
   assert.throws(() => openTabScopeStorage({ namespace: 1 }), TypeError)
   assert.throws(() => openTabScopeStorage({ namespace: null }), TypeError)
 })
