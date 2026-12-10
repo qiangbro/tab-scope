@@ -1,7 +1,6 @@
-const recordKey = 'tab-scope-storage:v1'
-// 沿用旧键，原地迁移成只保存 ID 的记录。
-const scopeIdKey = 'tab-scope-storage:handoff:v1'
-const contextKey = Symbol.for('tab-scope-storage:v1:context')
+const scopeIdKey = 'tab-scope-storage:scope-id'
+const partitionPrefix = 'tab-scope-storage:partition:'
+const contextKey = Symbol.for('tab-scope-storage:context')
 
 /**
  * 获取指定命名空间的标签页存储，顶层文档和同源 iframe 共享初始化结果。
@@ -72,7 +71,7 @@ async function claimScope(browser) {
 
   const storage = browser.sessionStorage
   const savedId = storage.getItem(scopeIdKey)
-  let id = readScopeId(savedId) ?? readRecord(storage.getItem(recordKey))?.id
+  let id = savedId
   if (!id || !await claim(locks, id)) {
     id = browser.crypto.randomUUID()
     if (!await claim(locks, id)) throw new Error('无法认领新的 Tab Scope。')
@@ -81,20 +80,6 @@ async function claimScope(browser) {
   cleanRecords(storage, id)
   if (savedId !== id) storage.setItem(scopeIdKey, id)
   return id
-}
-
-/** 从旧版记录中只读取 ID，兼容状态后缀和 JSON 两种旧格式。 */
-function readScopeId(raw) {
-  const value = raw?.trimEnd()
-  if (!value) return null
-  if (value.endsWith(':0') || value.endsWith(':1')) return value.slice(0, -2) || null
-  if (!value.startsWith('{')) return value
-  try {
-    const { id } = JSON.parse(value)
-    return typeof id === 'string' && id ? id : null
-  } catch {
-    return null
-  }
 }
 
 /**
@@ -107,28 +92,12 @@ function cleanRecords(storage, id) {
   const stale = []
   for (let index = 0; index < storage.length; index++) {
     const key = storage.key(index)
-    if (key === null || (key !== recordKey && !key.startsWith(`${recordKey}:`))) continue
+    if (!key?.startsWith(partitionPrefix)) continue
     const record = readRecord(storage.getItem(key))
     if (!record || record.id !== id) stale.push(key)
   }
   // 删除操作放在遍历之后，避免边遍历边修改集合。
   for (const key of stale) storage.removeItem(key)
-}
-
-/**
- * 生成命名空间对应的记录键，默认分区沿用 v1 记录键。
- * @param {string} namespace 命名空间名称，空字符串表示默认分区。
- * @returns {string} 当前命名空间的 sessionStorage 记录键。
- */
-function partitionKey(namespace) {
-  if (!namespace) return recordKey
-  try {
-    return `${recordKey}:${encodeURIComponent(namespace)}`
-  } catch (error) {
-    if (!(error instanceof URIError)) throw error
-    // JSON 保留单独的 UTF-16 代理项。额外的冒号使后备编码和已有键不重叠。
-    return `${recordKey}::${JSON.stringify(namespace)}`
-  }
 }
 
 /**
@@ -141,7 +110,7 @@ function partitionKey(namespace) {
 async function open(browser, scopeOpening, namespace) {
   const id = await scopeOpening
   const storage = browser.sessionStorage
-  const key = partitionKey(namespace)
+  const key = `${partitionPrefix}${JSON.stringify(namespace)}`
   const record = readRecord(storage.getItem(key))
   if (record && record.id === id) return createStorage(storage, id, key, record.entries)
 
@@ -178,7 +147,7 @@ function readRecord(raw) {
  */
 function claim(locks, id) {
   return new Promise((resolve, reject) => {
-    locks.request(`${recordKey}:${id}`, { ifAvailable: true }, (lock) => {
+    locks.request(`tab-scope-storage:scope:${id}`, { ifAvailable: true }, (lock) => {
       resolve(lock !== null)
       // 保持 Promise 挂起，锁由浏览器在文档卸载时释放。
       if (lock) return new Promise(() => {})

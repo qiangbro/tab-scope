@@ -44,7 +44,7 @@ tabScopeStorage.clear()
 
 ## 命名空间
 
-早期实现把当前作用域的所有键保存在同一条 `{ id, entries }` 记录里：任意一个键 `setItem()` 都要 `JSON.stringify({ id, entries })` 重新序列化整条记录并写回，键越多、值越大，单次写入开销越大。`namespace` 的需求正来自这里：把不同模块的数据拆进各自的 `sessionStorage` 记录，每个分区独立序列化、独立写入，更新一个分区时不会重写其他分区的记录：
+用 `namespace` 把不同模块的数据放进各自的 `sessionStorage` 分区。每个分区独立序列化和写入，更新一个分区时只重写该分区的记录。
 
 ```js
 const profile = await openTabScopeStorage({ namespace: 'profile' })
@@ -54,7 +54,7 @@ profile.setItem('name', '新玩家')
 battle.setItem('round', '3')
 ```
 
-参数必须是对象。省略 `namespace` 或传入空字符串时使用默认分区，与旧版行为一致。同一标签页的所有命名空间共享同一个作用域 ID 和锁。每个命名空间内的多个键共用一条记录，高频写入的大体积数据可以放进独立命名空间。
+参数必须是对象。省略 `namespace` 或传入空字符串时使用默认分区。同一标签页的所有命名空间共享同一个作用域 ID 和锁。每个命名空间内的多个键共用一条记录，高频写入的大体积数据可以放进独立命名空间。
 
 启动认领作用域时，库会自动清理当前标签页里不属于当前作用域 ID 的遗留分区（例如复制标签页、旧作用域或损坏数据留下的记录）。取得旧锁后，各独立分区继续保留。应用自己的 `sessionStorage` 键不受影响。
 
@@ -72,11 +72,11 @@ battle.setItem('round', '3')
 
 ## 核心原理
 
-`sessionStorage` 单独保存当前作用域 ID，默认分区损坏时仍可恢复同一 ID 下的其他分区。升级时可以从旧版标记或默认分区读取原有 ID。每个分区保存一条 `{ id, entries }` 记录，默认分区使用 `tab-scope-storage:v1`，其他分区在该键后追加编码后的命名空间。
+`sessionStorage` 用 `tab-scope-storage:scope-id` 单独保存当前作用域 ID，默认分区损坏时仍可恢复同一 ID 下的其他分区。每个分区保存一条 `{ id, entries }` 记录，键由 `tab-scope-storage:partition:` 和 JSON 编码的命名空间组成。使用此前存储格式的页面切换到当前版本后，从空状态开始。
 
-页面初始化时，使用 `ifAvailable` 尝试获取独占锁 `tab-scope-storage:v1:<id>`。拿到锁就保留该 ID 的分区。缺少 ID 或锁已被占用时，生成新 ID 并取得新锁，再清理该标签页中旧 ID 的数据。两个恢复页带着同一个 ID 同时打开时，先拿到旧锁的页面保留快照，其余页面各自开始新的作用域。各自带着不同 ID 的页面可以同时恢复自己的数据。
+页面初始化时，使用 `ifAvailable` 尝试获取独占锁 `tab-scope-storage:scope:<id>`。拿到锁就保留该 ID 的分区。缺少 ID 或锁已被占用时，生成新 ID 并取得新锁，再清理该标签页中属于其他作用域的分区。两个恢复页带着同一个 ID 同时打开时，先拿到旧锁的页面保留快照，其余页面各自开始新的作用域。各自带着不同 ID 的页面可以同时恢复自己的数据。
 
-锁回调返回一个持续挂起的 Promise，浏览器在文档卸载时释放这把锁。记录键和锁名中的 `v1` 表示内部格式版本。应用通过存储 API 读写数据。 [Web Locks 请求选项](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)
+锁回调返回一个持续挂起的 Promise，浏览器在文档卸载时释放这把锁。应用通过存储 API 读写数据。 [Web Locks 请求选项](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)
 
 `getItem()` 从内存中的 `Map` 同步读取。修改先写回当前分区在 `sessionStorage` 中的记录，写入成功后再更新内存数据。
 
@@ -98,7 +98,7 @@ battle.setItem('round', '3')
 
 ## Pinia
 
-Pinia 适配器支持 Pinia 2.2+、3.x 和 4.0.2+ 的 4.x 版本，依赖 Vue 3.3+。核心入口可以单独使用。
+Pinia 适配器使用 Pinia `^3.0.4` 和 Vue `^3.5.47`。核心入口可以单独使用。
 
 ```js
 import { createPinia } from 'pinia'
@@ -112,7 +112,7 @@ app.use(pinia)
 
 ## Zustand
 
-Zustand 适配器支持 Zustand 4.3+ 的 4.x 版本和 5.x。
+Zustand 适配器使用 Zustand `^5.1.0`。
 
 ```js
 import { persist } from 'zustand/middleware'
