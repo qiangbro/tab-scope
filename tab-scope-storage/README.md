@@ -17,9 +17,19 @@
 
 ## 安装
 
+从 npm 安装已发布版本。
+
 ```sh
 npm install tab-scope-storage
 ```
+
+要安装当前检出的源码，在仓库根目录打包。
+
+```sh
+npm pack --workspace tab-scope-storage
+```
+
+命令会在仓库根目录生成 `.tgz` 文件并输出文件名。在应用目录运行 `npm install <tarball-path>`，将 `<tarball-path>` 替换为该文件的实际路径。
 
 仓库内的三个 Showcase 直接使用本地源码。在仓库根目录运行 `npm ci` 即可安装演示所需的依赖。
 
@@ -76,6 +86,8 @@ battle.setItem('round', '3')
 
 页面初始化时，使用 `ifAvailable` 尝试获取独占锁 `tab-scope-storage:scope:v1:<id>`。拿到锁就保留该 ID 的分区。缺少 ID 或锁已被占用时，生成新 ID 并取得新锁，再清理该标签页中属于其他作用域的分区。两个恢复页带着同一个 ID 同时打开时，先拿到旧锁的页面保留快照，其余页面各自开始新的作用域。各自带着不同 ID 的页面可以同时恢复自己的数据。
 
+预渲染页面会等到激活后再读取 `sessionStorage`，以读取原页离开前保存的状态。由同源 iframe 发起的初始化也在顶层文档的环境中继续执行。
+
 锁回调返回一个持续挂起的 Promise，浏览器在文档卸载时释放这把锁。应用通过存储 API 读写数据。 [Web Locks 请求选项](https://developer.mozilla.org/en-US/docs/Web/API/LockManager/request)
 
 `getItem()` 从内存中的 `Map` 同步读取。修改先写回当前分区在 `sessionStorage` 中的记录，写入成功后再更新内存数据。
@@ -108,7 +120,13 @@ const pinia = createPinia().use(createTabScopePiniaPlugin(tabScopeStorage))
 app.use(pinia)
 ```
 
-安装插件后，每个 store 按 `$id` 保存 JSON 状态。恢复时会对各个 `ref` 或 `shallowRef` 独立赋值。类型兼容的 Setup Store 顶层响应式容器会保留原引用。共享默认对象的可替换嵌套字段会分别恢复各自的值，只读或不可删除的字段保留初始值。快照里缺少的顶层字段也沿用初始值。应在首次创建 store 前安装插件。
+在首次创建 store 前安装插件。插件在状态变化时按 `$id` 同步保存整个 `$state`。恢复时逐个替换已声明的顶层字段，快照中缺少的字段沿用初始值。
+
+### Pinia 用法规约
+
+- Options Store 在 `state()` 中声明可写字段。Setup Store 用 `ref()` 或 `shallowRef()` 声明每个需要保存的顶层字段。更新 `shallowRef` 中的对象或数组时，给 `.value` 赋一个新值。
+- 状态只存可用 JSON 原样往返的数据，包括有限数字、字符串、布尔值、`null`、普通对象和数组。日期可以先转成字符串。函数、类实例、嵌套 `ref` 和其他运行时对象应放在持久化状态之外。
+- 把对象和数组当作可整体替换的数据。读取最新值时通过 `store` 或 ref 的 `.value` 访问。需要在多处使用同一份数据时，只保存一份，在其他位置通过 getter 或 ID 引用它。
 
 ## Zustand
 

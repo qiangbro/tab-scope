@@ -46,7 +46,7 @@ function createLocks() {
 
 /** 安装伪造的浏览器环境，返回其中的会话存储后端。 */
 function install(storage = createStorage(), locks = createLocks()) {
-  globalThis.window = { sessionStorage: storage, navigator: { locks }, crypto: globalThis.crypto }
+  globalThis.window = { document: {}, sessionStorage: storage, navigator: { locks }, crypto: globalThis.crypto, Function, Promise }
   return storage
 }
 
@@ -337,6 +337,39 @@ test('启动时清理其他作用域遗留的分区', async (t) => {
   assert.equal(duplicate.getItem(brokenRecordKey), null)
   assert.equal(duplicate.getItem('native-test'), '保留')
   assert.equal(readRecord(storage, leftRecordKey).id, id)
+})
+
+test('转换写入参数时发生的写入会保留', async (t) => {
+  t.after(() => { delete globalThis.window })
+  install()
+  const scope = await (await load()).openTabScopeStorage()
+
+  scope.setItem('outer', {
+    toString() {
+      scope.setItem('inner', '保留')
+      return '外层'
+    },
+  })
+
+  assert.equal(scope.getItem('outer'), '外层')
+  assert.equal(scope.getItem('inner'), '保留')
+})
+
+test('转换删除参数时发生的写入会保留', async (t) => {
+  t.after(() => { delete globalThis.window })
+  install()
+  const scope = await (await load()).openTabScopeStorage()
+  scope.setItem('old', '删除')
+
+  scope.removeItem({
+    toString() {
+      scope.setItem('new', '保留')
+      return 'old'
+    },
+  })
+
+  assert.equal(scope.getItem('old'), null)
+  assert.equal(scope.getItem('new'), '保留')
 })
 
 // 验证参数必须是对象，namespace 必须是字符串。

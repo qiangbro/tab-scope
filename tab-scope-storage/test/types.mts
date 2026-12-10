@@ -19,8 +19,12 @@ storage.clear()
 
 createPinia().use(createTabScopePiniaPlugin(storage))
 type Counter = { count: number }
+const counterStorage = createTabScopeZustandStorage<Counter>(storage)
+const savedCount: number | undefined = counterStorage.getItem('counter')?.state.count
+const writeResult: void = counterStorage.setItem('counter', { state: { count: 1 } })
+const removeResult: void = counterStorage.removeItem('counter')
 // 创建类型为 Counter 的测试初始状态。
 createStore<Counter>()(persist(() => ({ count: 0 }), {
   name: 'counter',
-  storage: createTabScopeZustandStorage<Counter>(storage),
+  storage: counterStorage,
 }))

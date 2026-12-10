@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import puppeteer from 'puppeteer-core'
 import { build } from 'vite'
@@ -73,9 +74,10 @@ async function writeSample(page, value) {
 }
 
 /** 启动临时 HTTP 服务，提供本次测试使用的页面和脚本。 */
-async function serveFiles(t, files) {
+async function serveFiles(t, files, onRequest) {
   // 按请求路径返回对应的测试资源。
   const server = createServer((request, response) => {
+    onRequest?.(request.url)
     const file = files.get(request.url)
     if (file === undefined) {
       response.writeHead(404).end()
@@ -230,6 +232,79 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   await frameFirst.reload()
   assert.equal(await readFrameNote(frameFirst), 'iframe 先写入')
   await frameFirst.close()
+
+  await t.test('首先发起初始化的 iframe 被移除后，顶层页面仍能打开存储', async () => {
+    const page = await browser.newPage()
+    try {
+      await page.goto(new URL('/frame-test.html', url).href)
+      await page.evaluate(async (source) => {
+        const host = await import(source)
+        const frame = document.createElement('iframe')
+        document.body.append(frame)
+        const child = await frame.contentWindow.eval(`import(${JSON.stringify(source)})`)
+        const first = child.openTabScopeStorage({ namespace: 'frame' })
+        const second = host.openTabScopeStorage({ namespace: 'host' })
+        frame.remove()
+        await Promise.race([
+          Promise.all([first, second]).then(([frameStorage, hostStorage]) => {
+            frameStorage.setItem('note', 'iframe 的数据')
+            hostStorage.setItem('note', '顶层页面的数据')
+          }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('存储初始化超时')), 2000)),
+        ])
+      }, libraryPath)
+      await page.reload()
+      const values = await page.evaluate(async (source) => {
+        const { openTabScopeStorage } = await import(source)
+        const frames = await openTabScopeStorage({ namespace: 'frame' })
+        const host = await openTabScopeStorage({ namespace: 'host' })
+        return [frames.getItem('note'), host.getItem('note')]
+      }, libraryPath)
+      assert.deepEqual(values, ['iframe 的数据', '顶层页面的数据'])
+    } finally {
+      await page.close()
+    }
+  })
+
+  await t.test('激活预渲染页面时保留原页随后写入的草稿', async (subtest) => {
+    const library = await readFile(join(root, '..', libraryPath))
+    const { promise: openedInPrerender, resolve } = Promise.withResolvers()
+    const origin = await serveFiles(subtest, new Map([
+      ['/source', '<a href="/destination">打开下一页</a><script type="speculationrules">{"prerender":[{"source":"list","urls":["/destination"],"eagerness":"immediate"}]}</script>'],
+      ['/destination', `<script type="module">
+        import { openTabScopeStorage } from '${libraryPath}'
+        const opening = openTabScopeStorage()
+        if (document.prerendering) void fetch('/prerender-opened')
+        const scope = await opening
+        document.body.dataset.draft = scope.getItem('draft') ?? ''
+      </script>`],
+      ['/prerender-opened', ''],
+      [libraryPath, library],
+    ]), (path) => {
+      if (path === '/prerender-opened') resolve(true)
+    })
+
+    const page = await browser.newPage()
+    try {
+      await page.goto(`${origin}/source`)
+      assert.equal(await Promise.race([openedInPrerender, delay(5000, false, { ref: false })]), true)
+      await page.evaluate(async (source) => {
+        const { openTabScopeStorage } = await import(source)
+        const scope = await openTabScopeStorage()
+        scope.setItem('draft', '预渲染期间保存的草稿')
+      }, libraryPath)
+      await Promise.all([page.waitForNavigation(), page.locator('a').click()])
+      await page.waitForSelector('body[data-draft]', { timeout: 5000 })
+      const result = await page.evaluate(() => ({
+        draft: document.body.dataset.draft,
+        activationStart: performance.getEntriesByType('navigation')[0].activationStart,
+      }))
+      assert.ok(result.activationStart > 0)
+      assert.equal(result.draft, '预渲染期间保存的草稿')
+    } finally {
+      await page.close()
+    }
+  })
 
   const writeFrameNote = (page, note) => page.evaluate(async (source, note) => {
     const { openTabScopeStorage } = await import(source)
@@ -529,11 +604,19 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   }
 })
 
-// 检查原生演示的生产构建只引入核心库。
-test('演示的生产构建只包含库的核心入口', async () => {
+test('演示的生产构建可从子路径加载核心入口', async () => {
   const result = await build({ root, logLevel: 'silent', build: { write: false } })
   // 汇总所有构建产物。
   const outputs = [result].flat().flatMap(({ output }) => output)
+  const html = outputs.find((file) => file.fileName === 'index.html')
+  const entry = outputs.find((file) => file.type === 'chunk' && file.isEntry)
+  assert.ok(html)
+  assert.ok(entry)
+  const script = /<script\b[^>]*\bsrc="([^"]+)"/.exec(html.source)?.[1]
+  assert.ok(script)
+  const page = new URL('https://example.test/showcase/')
+  assert.equal(new URL(script, page).href, new URL(entry.fileName, page).href)
+
   // 从构建块中收集实际包含的模块路径。
   const moduleIds = outputs.flatMap((chunk) => Object.keys(chunk.modules ?? {}))
   // 确认构建产物包含核心入口。

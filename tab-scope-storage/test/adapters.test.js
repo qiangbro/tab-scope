@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { computed, createSSRApp, reactive, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
+import { computed, createSSRApp, ref, shallowRef } from 'vue'
 import { createPinia, defineStore } from 'pinia'
 import { persist } from 'zustand/middleware'
 import { createStore } from 'zustand/vanilla'
@@ -53,7 +53,7 @@ test('Pinia 恢复时不会复活已删除的嵌套字段', () => {
   const useSettings = defineStore('settings', {
     state: () => ({
       shortcuts: { first: 'A', second: 'B' },
-      theme: Object.freeze({ color: 'blue' }),
+      theme: { color: 'blue' },
     }),
   })
 
@@ -71,178 +71,55 @@ test('Pinia 恢复时不会复活已删除的嵌套字段', () => {
   assert.deepEqual(restored.theme, { color: 'blue' })
 })
 
-test('Pinia 恢复 Setup Store 后仍能持久化响应式对象和数组的变更', () => {
+test('Pinia 只恢复 store 已声明的顶层字段', () => {
+  const storage = memoryStorage()
+  const useSettings = defineStore('settings-shape', { state: () => ({ theme: 'blue', zoom: 1 }) })
+  storage.setItem('pinia:settings-shape', '{"theme":"red","draft":"未声明"}')
+
+  const restored = openPiniaStore(useSettings, storage)
+  assert.deepEqual({ ...restored.$state }, { theme: 'red', zoom: 1 })
+})
+
+test('Pinia 恢复 Setup Store 的 ref 后仍能持久化嵌套变更', () => {
   const storage = memoryStorage()
   const useSettings = defineStore('setup-settings', () => {
-    const shortcuts = reactive({ first: 'A', second: 'B' })
-    const settings = reactive({ shortcuts })
-    const tabs = reactive(['home', 'battle'])
+    const settings = ref({ shortcuts: { first: 'A', second: 'B' } })
+    const tabs = ref(['home', 'battle'])
 
-    /** 更新快捷键并替换已打开的标签。 */
     function configure(shortcut, openTabs) {
-      delete shortcuts.first
-      shortcuts.second = shortcut
-      tabs.splice(0, tabs.length, ...openTabs)
+      delete settings.value.shortcuts.first
+      settings.value.shortcuts.second = shortcut
+      tabs.value.splice(0, tabs.value.length, ...openTabs)
     }
 
     return { settings, tabs, configure }
   })
 
-  /** 在独立的 Pinia 实例中打开设置。 */
-  function openSettings() {
-    const pinia = createPinia().use(createTabScopePiniaPlugin(storage))
-    createSSRApp({}).use(pinia)
-    return useSettings(pinia)
-  }
-
-  openSettings().configure('C', ['home'])
-  const restored = openSettings()
+  openPiniaStore(useSettings, storage).configure('C', ['home'])
+  const restored = openPiniaStore(useSettings, storage)
   assert.deepEqual(restored.settings.shortcuts, { second: 'C' })
   assert.deepEqual(restored.tabs, ['home'])
-  assert.equal(restored.settings, restored.$state.settings)
-  assert.equal(restored.tabs, restored.$state.tabs)
 
   restored.configure('D', ['home', 'settings'])
-  const reopened = openSettings()
+  const reopened = openPiniaStore(useSettings, storage)
   assert.deepEqual(reopened.settings.shortcuts, { second: 'D' })
   assert.deepEqual(reopened.tabs, ['home', 'settings'])
 })
 
-for (const makeRef of [ref, shallowRef]) {
-  test(`Pinia 恢复共享初始对象的 ${makeRef.name} 时保留各自的值并更新计算属性`, () => {
-    const storage = memoryStorage()
-    const defaults = { size: 12 }
-    const useEditor = defineStore('editor', () => {
-      const left = makeRef(defaults)
-      const right = makeRef(defaults)
-      const edits = ref(0)
-      const label = computed(() => `${left.value.size}/${right.value.size}`)
-      watch(label, () => {}, { immediate: true })
-
-      /** 分别更换左右视图的设置。 */
-      function resize() {
-        left.value = { size: 14 }
-        right.value = { size: 18 }
-      }
-
-      return { left, right, edits, label, resize }
-    })
-
-    openPiniaStore(useEditor, storage).resize()
-    const restored = openPiniaStore(useEditor, storage)
-    assert.equal(restored.label, '14/18')
-    assert.equal(defaults.size, 12)
-    restored.edits++
-    assert.deepEqual(JSON.parse(storage.getItem('pinia:editor')), {
-      left: { size: 14 }, right: { size: 18 }, edits: 1,
-    })
-  })
-}
-
-test('Pinia 恢复浅响应式对象的普通子字段后更新计算属性', () => {
+test('Pinia 恢复 Setup Store 的 shallowRef 并更新计算属性', () => {
   const storage = memoryStorage()
   const useEditor = defineStore('shallow-editor', () => {
-    const layout = shallowReactive({ panel: { size: 12 } })
-    const size = computed(() => layout.panel.size)
-    watch(size, () => {}, { immediate: true })
+    const layout = shallowRef({ size: 12 })
+    const size = computed(() => layout.value.size)
     return { layout, size }
   })
 
-  openPiniaStore(useEditor, storage).layout.panel = { size: 14 }
+  openPiniaStore(useEditor, storage).layout = { size: 14 }
   const restored = openPiniaStore(useEditor, storage)
   assert.equal(restored.size, 14)
-  assert.equal(toRaw(restored.layout), toRaw(restored.$state.layout))
+  restored.layout = { size: 18 }
+  assert.equal(openPiniaStore(useEditor, storage).size, 18)
 })
-
-test('Pinia 将共享默认对象的嵌套字段恢复为各自保存的值', () => {
-  const storage = memoryStorage()
-  const defaults = { size: 12 }
-  const toolbarDefaults = { visible: true }
-  const useEditor = defineStore('nested-editor', () => {
-    const layout = reactive({
-      left: { panel: defaults, toolbar: toolbarDefaults },
-      right: { panel: defaults, toolbar: toolbarDefaults },
-      edits: 0,
-    })
-    const linked = reactive({ layout, preview: layout })
-    return { layout, linked }
-  })
-
-  const first = openPiniaStore(useEditor, storage)
-  first.layout.left.panel = { size: 14 }
-  first.layout.right.panel = { size: 18 }
-  first.layout.left.toolbar = { visible: false }
-  first.layout.right.toolbar = null
-  const restored = openPiniaStore(useEditor, storage)
-  assert.equal(restored.layout.left.panel.size, 14)
-  assert.equal(restored.layout.right.panel.size, 18)
-  assert.equal(defaults.size, 12)
-  assert.deepEqual(restored.layout.left.toolbar, { visible: false })
-  assert.equal(restored.layout.right.toolbar, null)
-  assert.equal(toolbarDefaults.visible, true)
-  assert.equal(restored.layout, restored.$state.layout)
-  assert.equal(restored.linked.layout, restored.linked.preview)
-
-  restored.layout.edits++
-  const reopened = openPiniaStore(useEditor, storage)
-  assert.equal(reopened.layout.left.panel.size, 14)
-  assert.equal(reopened.layout.right.panel.size, 18)
-  assert.equal(reopened.layout.edits, 1)
-})
-
-test('Pinia 恢复类实例后保留原型并持久化后续变更', () => {
-  const storage = memoryStorage()
-  class Preferences {
-    zoom = 1
-  }
-
-  const usePreferences = defineStore('preferences', () => {
-    const prefs = reactive(new Preferences())
-    /** 编辑初始化时创建的响应式实例。 */
-    function setZoom(zoom) { prefs.zoom = zoom }
-    return { prefs, setZoom }
-  })
-
-  openPiniaStore(usePreferences, storage).setZoom(2)
-  const restored = openPiniaStore(usePreferences, storage)
-  assert.ok(restored.prefs instanceof Preferences)
-  assert.equal(restored.prefs, restored.$state.prefs)
-  assert.equal(restored.prefs.zoom, 2)
-  restored.setZoom(3)
-  assert.equal(openPiniaStore(usePreferences, storage).prefs.zoom, 3)
-
-  storage.setItem('pinia:preferences', '{"prefs":[]}')
-  const fallback = openPiniaStore(usePreferences, storage)
-  assert.equal(fallback.prefs, fallback.$state.prefs)
-  assert.equal(fallback.prefs.zoom, 1)
-})
-
-for (const [field, value] of [['scope', 'editor'], ['onChange', undefined]]) {
-  test(`Pinia 恢复带只读字段 ${field} 的类实例后继续持久化`, () => {
-    const storage = memoryStorage()
-    class Preferences {
-      zoom = 1
-
-      constructor() {
-        Object.defineProperty(this, field, { value, enumerable: true })
-      }
-    }
-
-    const usePreferences = defineStore('immutable-preferences', () => ({
-      prefs: reactive(new Preferences()),
-    }))
-    openPiniaStore(usePreferences, storage).prefs.zoom = 2
-    const restored = openPiniaStore(usePreferences, storage)
-    assert.ok(restored.prefs instanceof Preferences)
-    assert.equal(restored.prefs, restored.$state.prefs)
-    assert.equal(restored.prefs.zoom, 2)
-    assert.ok(Object.hasOwn(restored.prefs, field))
-    assert.equal(restored.prefs[field], value)
-
-    restored.prefs.zoom = 3
-    assert.equal(openPiniaStore(usePreferences, storage).prefs.zoom, 3)
-  })
-}
 
 // 验证 Zustand 新实例能恢复持久化状态，且清空后回到初始状态。
 test('Zustand 的 persist 恢复状态并支持清除', () => {

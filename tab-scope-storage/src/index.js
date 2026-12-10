@@ -61,26 +61,51 @@ function getHostWindow() {
   throw new Error('Tab Scope 需要与顶层窗口同源。')
 }
 
+/** 让异步回调从顶层窗口的 JavaScript 环境调用，发起初始化的 iframe 移除后仍可执行。 */
+function hostCallback(browser, callback) {
+  return browser.Function.prototype.call.bind(callback, undefined)
+}
+
+/** 预渲染时等浏览器切换回标签页的实际存储。 */
+function whenActive(browser) {
+  const { document, Promise } = browser
+  if (!document.prerendering) return Promise.resolve()
+
+  return new Promise((resolve, reject) => {
+    const subscribe = document.addEventListener.bind(document, 'prerenderingchange', resolve, { once: true })
+    Promise.resolve().then(subscribe).catch(reject)
+  })
+}
+
 /**
  * 按保存的 ID 尝试取锁，锁仍被占用时以新 ID 开始。
  * @param {Window} browser 当前标签页的顶层窗口。
  * @returns {Promise<string>} 当前文档认领到的作用域 ID。
  */
-async function claimScope(browser) {
-  const locks = browser.navigator.locks
-  if (!locks) throw new Error('Tab Scope 需要支持 Web Locks 的安全上下文（HTTPS 或 localhost）。')
+function claimScope(browser) {
+  return whenActive(browser).then(hostCallback(browser, () => {
+    const locks = browser.navigator.locks
+    if (!locks) throw new Error('Tab Scope 需要支持 Web Locks 的安全上下文（HTTPS 或 localhost）。')
 
-  const storage = browser.sessionStorage
-  const savedId = storage.getItem(scopeIdKey)
-  let id = savedId
-  if (!id || !await claim(locks, id)) {
-    id = browser.crypto.randomUUID()
-    if (!await claim(locks, id)) throw new Error('无法认领新的 Tab Scope。')
-  }
+    const storage = browser.sessionStorage
+    const savedId = storage.getItem(scopeIdKey)
+    const previous = savedId ? claim(browser, locks, savedId) : browser.Promise.resolve(false)
 
-  cleanRecords(storage, id)
-  if (savedId !== id) storage.setItem(scopeIdKey, id)
-  return id
+    return previous.then(hostCallback(browser, (held) => {
+      if (held) {
+        cleanRecords(storage, savedId)
+        return savedId
+      }
+
+      const id = browser.crypto.randomUUID()
+      return claim(browser, locks, id).then(hostCallback(browser, (claimed) => {
+        if (!claimed) throw new Error('无法认领新的 Tab Scope。')
+        cleanRecords(storage, id)
+        storage.setItem(scopeIdKey, id)
+        return id
+      }))
+    }))
+  }))
 }
 
 /**
@@ -108,16 +133,17 @@ function cleanRecords(storage, id) {
  * @param {string} namespace 命名空间名称，空字符串表示默认分区。
  * @returns {Promise<import('./index.js').TabScopeStorage>} 只操作当前分区的存储对象。
  */
-async function open(browser, scopeOpening, namespace) {
-  const id = await scopeOpening
-  const storage = browser.sessionStorage
-  const key = `${partitionPrefix}${JSON.stringify(namespace)}`
-  const record = readRecord(storage.getItem(key))
-  if (record && record.id === id) return createStorage(storage, id, key, record.entries)
+function open(browser, scopeOpening, namespace) {
+  return scopeOpening.then(hostCallback(browser, (id) => {
+    const storage = browser.sessionStorage
+    const key = `${partitionPrefix}${JSON.stringify(namespace)}`
+    const record = readRecord(storage.getItem(key))
+    if (record && record.id === id) return createStorage(storage, id, key, record.entries)
 
-  // 分区记录缺失或来自复制标签页的旧作用域，按空分区处理并覆盖原记录。
-  storage.setItem(key, JSON.stringify({ id, entries: [] }))
-  return createStorage(storage, id, key, new Map())
+    // 分区记录缺失或来自复制标签页的旧作用域，按空分区处理并覆盖原记录。
+    storage.setItem(key, JSON.stringify({ id, entries: [] }))
+    return createStorage(storage, id, key, new Map())
+  }))
 }
 
 /**
@@ -142,17 +168,23 @@ function readRecord(raw) {
 
 /**
  * 尝试申请作用域对应的独占锁。
+ * @param {Window} browser 当前标签页的顶层窗口。
  * @param {LockManager} locks 当前页面的 Web Locks 管理器。
  * @param {string} id 准备认领的作用域 ID。
  * @returns {Promise<boolean>} 取得锁时为 true，已被占用时为 false。
  */
-function claim(locks, id) {
+function claim(browser, locks, id) {
+  const { Promise } = browser
   return new Promise((resolve, reject) => {
-    locks.request(`tab-scope-storage:scope:${formatVersion}:${id}`, { ifAvailable: true }, (lock) => {
+    const onLock = hostCallback(browser, (lock) => {
       resolve(lock !== null)
       // 保持 Promise 挂起，锁由浏览器在文档卸载时释放。
       if (lock) return new Promise(() => {})
-    }).catch(reject)
+    })
+    const name = `tab-scope-storage:scope:${formatVersion}:${id}`
+    // 由顶层窗口的 Promise 发起原生请求，让浏览器记录顶层文档作为发起环境。
+    const request = locks.request.bind(locks, name, { ifAvailable: true }, onLock)
+    Promise.resolve().then(request).catch(reject)
   })
 }
 
@@ -183,14 +215,17 @@ function createStorage(storage, id, key, entries) {
     getItem(key) { return entries.get(String(key)) ?? null },
     /** 将键和值转为字符串，保存到当前作用域。 */
     setItem(key, value) {
+      const name = String(key)
+      const text = String(value)
       const next = new Map(entries)
-      next.set(String(key), String(value))
+      next.set(name, text)
       commit(next)
     },
     /** 删除当前作用域内指定的键。 */
     removeItem(key) {
+      const name = String(key)
       const next = new Map(entries)
-      if (next.delete(String(key))) commit(next)
+      if (next.delete(name)) commit(next)
     },
     /** 清空当前作用域的键值，保留作用域 ID。 */
     clear() {
