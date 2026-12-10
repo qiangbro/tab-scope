@@ -38,12 +38,12 @@ Tab Scope 用 `sessionStorage` 保存分区数据，并为每个作用域 ID 申
 ```js
 if (previousId !== undefined) {
   // 先消费交接标记，避免等待取锁期间的副本再次使用它。
-  markActive(storage, previousId)
+  markActive(storage, previousId, scope)
   if (await claim(locks, previousId, true)) id = previousId
 }
 ```
 
-原文档在 `pagehide` 时记录离开前的历史条目。新文档先根据导航信息确认交接，再申请旧锁。Chrome 复制使用中的页面，或复制未初始化本库的中间页再后退时，副本会从空作用域开始。同一标签页正常刷新仍可读回数据。关闭后直接恢复与其副本可能具有相同的浏览器信号，Tab Scope 在这类情况下会创建空作用域。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
+原文档在 `pagehide` 时记录历史条目和离开时间。新文档根据导航来源及开始时间确认交接，再申请旧锁。Chrome 复制未初始化本库的中间页后，副本先后退再前进时，重新开始的导航晚于原有交接，因而从空作用域开始。同一标签页正常刷新仍可读回数据。关闭后直接恢复与其副本可能具有相同的浏览器信号，Tab Scope 在这类情况下会创建空作用域。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
 
 ## Showcase
 
@@ -52,7 +52,7 @@ if (previousId !== undefined) {
 - [Pinia Showcase](./tab-scope-storage-showcase-pinia) 用 Vue `v-model` 绑定输入草稿，提交后由 Pinia 插件持久化 Tab Scope 样本。
 - [Zustand Showcase](./tab-scope-storage-showcase-zustand) 用 React 受控输入和 Zustand 的 `useStore` 同步草稿，提交后通过 `persist` 和 Tab Scope 适配器持久化样本。
 
-三个 Showcase 各自包含页面、存储对比代码和 Chrome 测试，并为同源共享存储使用独立的样本键。它们都使用仓库内的 `tab-scope-storage` 源码。原生页直接导入源码，Pinia 和 Zustand 通过 `file:../tab-scope-storage` 引用本地库。
+三个 Showcase 各自包含页面、存储对比代码和 Chrome 测试，并为同源共享存储使用独立的样本键。IndexedDB 打开超过一秒时，相应行会提示超时，其他存储仍可操作。它们都使用仓库内的 `tab-scope-storage` 源码。原生页直接导入源码，Pinia 和 Zustand 通过 `file:../tab-scope-storage` 引用本地库。
 
 ## 原生 Showcase
 

@@ -272,4 +272,37 @@ test('Chrome Pinia 演示：适配器持久化、刷新、复制与清空', { ti
     await writeSample(original, '清除后')
     assert.equal((await readValues(original)).indexedDB, '清除后')
   })
+
+  await t.test('IndexedDB 打开超时后仍可操作，且不会补写超时样本', async () => {
+    const blocked = await original.evaluateHandle(async (name) => {
+      const connection = await new Promise((resolve, reject) => {
+        const request = indexedDB.open(name, 1)
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+      const deletion = indexedDB.deleteDatabase(name)
+      const deleted = new Promise((resolve) => { deletion.onsuccess = () => resolve() })
+      await new Promise((resolve) => { deletion.onblocked = () => resolve() })
+      return { connection, deleted }
+    }, 'tab-scope-storage-showcase-pinia')
+
+    try {
+      await original.locator('#sample').fill('超时样本')
+      await original.locator('#save').click()
+      await original.waitForSelector('#save:enabled', { timeout: 3000 })
+      assert.equal(await original.$eval('output[data-storage="indexedDB"]', (row) => row.dataset.state), 'error')
+      assert.equal(await original.$eval('output[data-storage="local"]', (row) => row.textContent), '超时样本')
+    } finally {
+      await blocked.evaluate(({ connection, deleted }) => {
+        connection.close()
+        return deleted
+      })
+      await blocked.dispose()
+    }
+
+    await clickButton(original, 'read')
+    assert.equal((await readValues(original)).indexedDB, null)
+    await writeSample(original, '重试成功')
+    assert.equal((await readValues(original)).indexedDB, '重试成功')
+  })
 })

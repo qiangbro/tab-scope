@@ -76,12 +76,12 @@ battle.setItem('round', '3')
 
 ### 选择作用域
 
-顶层文档持锁时，`tab-scope-storage:handoff:v1` 保存使用中标记，并为后续交接预留空间。即使应用写满了剩余配额，交接时也能在原有空间内记录历史条目。Chrome 的 `pageswap` 用于识别跨文档导航。接收方验证导航信息后，先把标记改回使用中，再申请旧锁。 [页面切换事件](https://developer.mozilla.org/en-US/docs/Web/API/Window/pageswap_event)
+顶层文档持锁时，`tab-scope-storage:handoff:v1` 保存使用中标记，并预留交接空间。离开时用该空间记录历史条目、来源 URL 的固定长度指纹和离开时间。接收方先比较来源和导航开始时间，再申请旧锁。副本复制已有历史时，后来重走历史的导航会晚于原有交接。等锁期间再次刷新时，等待中的文档也能写入本次刷新所需的交接记录。 [页面切换事件](https://developer.mozilla.org/en-US/docs/Web/API/Window/pageswap_event) · [导航时间基准](https://developer.mozilla.org/en-US/docs/Web/API/Performance/timeOrigin)
 
-普通刷新可迁移没有交接标记的早期记录，以及只保存了释放状态的旧版标记。缺少 Navigation Activation 时，会使用来源 URL 和历史记录长度判断普通导航。同源重定向后的刷新仍能交接。Chrome 直接恢复已关闭的标签页时，恢复页与其副本可能具有相同的浏览器信号，因此都从空作用域开始。
+普通刷新可迁移没有交接标记的早期记录，以及只保存了释放状态的旧版标记。缺少 `pageswap` 时，升级后的普通刷新仍可在来源匹配时迁移旧版标记。缺少 Navigation Activation 时，会根据来源 URL 指纹和历史记录长度判断交接，长地址和同源重定向也在此范围内。浏览器信号不足时会创建空作用域，例如 Chrome 直接恢复已关闭的标签页。
 
 ```js
-async function claimScope(browser) {
+async function claimScope(browser, scope) {
   const locks = browser.navigator.locks
   if (!locks) throw new Error('Tab Scope 需要支持 Web Locks 的安全上下文（HTTPS 或 localhost）。')
 
@@ -97,14 +97,14 @@ async function claimScope(browser) {
   let id
   if (previousId !== undefined) {
     // 先消费交接标记，避免等待取锁期间的副本再次使用它。
-    markActive(storage, previousId)
+    markActive(storage, previousId, scope)
     if (await claim(locks, previousId, true)) id = previousId
   }
   if (id === undefined) {
     id = browser.crypto.randomUUID()
     if (!await claim(locks, id)) throw new Error('无法认领新的 Tab Scope。')
     storage.setItem(recordKey, JSON.stringify({ id, entries: [] }))
-    markActive(storage, id)
+    markActive(storage, id, scope)
   }
 
   // 启动时顺带清理其他作用域留下的分区，避免 sessionStorage 累积过期记录。
@@ -113,24 +113,30 @@ async function claimScope(browser) {
 }
 
 function canResume(browser, navigation, handoff) {
-  // 浏览器确认原文档直接离开时，恢复页和它的副本带着同样的快照。
-  if (handoff.navigated === false) return false
+  const reload = navigation?.type === 'reload'
+  // 缺少 pageswap 的旧版本也会在普通刷新时保存 false，只允许验证过的刷新迁移。
+  if (handoff.navigated === false && (!reload || 'onpageswap' in browser)) return false
+  // 接收页面的导航必须早于原文档离开。副本事后重走历史时会开始一次更晚的导航。
+  const direct = handoff.releasedAt === null ? reload : browser.performance.timeOrigin < handoff.releasedAt
   const activation = browser.navigation?.activation
   if (handoff.entryId && activation) {
-    if (activation.from?.id === handoff.entryId) return true
+    if (direct && activation.from?.id === handoff.entryId) return true
     if (activation.entry?.id !== handoff.entryId) return false
-    if (navigation?.type === 'reload') return true
+    if (reload) return direct
     // 往返缓存未命中时，只有存在原历史条目的诊断信息才允许交接。
     return activation.navigationType === 'traverse' && Boolean(navigation?.notRestoredReasons)
   }
+  if (!direct) return false
   const historyLength = browser.history?.length
-  if (navigation?.type === 'reload') {
-    return handoff.url === null || browser.location?.href === handoff.url ||
-      (navigation.redirectCount > 0 && Number.isSafeInteger(handoff.historyLength) && historyLength === handoff.historyLength)
+  const knownSource = handoff.url !== null || handoff.urlHash !== null
+  if (reload) {
+    if (!knownSource) return handoff.historyLength === undefined
+    return matchesSource(handoff, browser.location?.href) || (navigation.redirectCount > 0 &&
+      Number.isSafeInteger(handoff.historyLength) && historyLength === handoff.historyLength)
   }
   if (navigation?.type !== 'navigate' || !(historyLength > 1)) return false
   const referrer = browser.document.referrer
-  if (referrer && referrer === handoff.url?.split('#', 1)[0]) return true
+  if (matchesSource(handoff, referrer)) return true
   // 精简来源策略只留下源地址，和缺失来源的情况一样需要用历史长度确认。
   const originOnly = browser.location && referrer === `${browser.location.origin}/`
   return (!referrer || originOnly) && Number.isSafeInteger(handoff.historyLength) &&
@@ -239,7 +245,7 @@ const pinia = createPinia().use(createTabScopePiniaPlugin(tabScopeStorage))
 app.use(pinia)
 ```
 
-安装插件后，每个 store 按 `$id` 保存 JSON 状态。恢复时会对各个 `ref` 或 `shallowRef` 独立赋值。对于 Setup Store 直接持有的可写响应式对象、数组和普通类实例，插件会在快照类型兼容时保留原引用并更新内容。快照里缺少的顶层字段沿用 store 的初始值。应在首次创建 store 前安装插件。
+安装插件后，每个 store 按 `$id` 保存 JSON 状态。恢复时会对各个 `ref` 或 `shallowRef` 独立赋值。类型兼容的 Setup Store 顶层响应式容器会保留原引用。共享默认对象的可替换嵌套字段会分别恢复各自的值，只读或不可删除的字段保留初始值。快照里缺少的顶层字段也沿用初始值。应在首次创建 store 前安装插件。
 
 ## Zustand
 

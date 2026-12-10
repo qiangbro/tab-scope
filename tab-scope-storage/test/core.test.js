@@ -4,6 +4,7 @@ import { test } from 'node:test'
 const recordKey = 'tab-scope-storage:v1'
 const handoffKey = 'tab-scope-storage:handoff:v1'
 let moduleVersion = 0
+let documentTime = 1000
 
 /** 用独立的查询串加载库模块，让每个用例拥有全新的初始化缓存。 */
 function load() {
@@ -47,12 +48,14 @@ function createLocks(held = new Set()) {
 /** 安装伪造的浏览器环境，返回其中的会话存储后端。 */
 function install(storage = createStorage(), locks = createLocks(), type = 'navigate') {
   const events = new EventTarget()
+  const timeOrigin = documentTime++
   globalThis.window = {
     document: {},
+    location: new URL('https://example.test/'),
     sessionStorage: storage,
     navigator: { locks },
     crypto: globalThis.crypto,
-    performance: { getEntriesByType: () => [{ type, redirectCount: 0 }] },
+    performance: { timeOrigin, now: () => 10, getEntriesByType: () => [{ type, redirectCount: 0 }] },
     addEventListener: events.addEventListener.bind(events),
     dispatchEvent: events.dispatchEvent.bind(events),
   }
@@ -140,6 +143,30 @@ test('刷新后命名空间恢复原有数据', async (t) => {
   assert.equal(readRecord(storage, `${recordKey}:game`).id, id)
 })
 
+// 接收页正在排队取锁时刷新，下一份文档仍应接到原作用域。
+test('等候旧锁的页面再次刷新仍可恢复原数据', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  const sourceEntry = { id: '来源' }
+  const receiverEntry = { id: '接收方' }
+  window.navigation = { currentEntry: sourceEntry }
+  const first = await load()
+  const saved = await first.openTabScopeStorage()
+  saved.setItem('draft', '保留')
+  window.dispatchEvent(new Event('pagehide'))
+
+  install(storage, { request: () => new Promise(() => {}) })
+  window.navigation = { currentEntry: receiverEntry, activation: { entry: receiverEntry, from: sourceEntry } }
+  const waiting = await load()
+  waiting.openTabScopeStorage()
+  window.dispatchEvent(new Event('pagehide'))
+
+  install(storage, createLocks(), 'reload')
+  window.navigation = { currentEntry: receiverEntry, activation: { entry: receiverEntry, from: receiverEntry } }
+  const reloaded = await load()
+  assert.equal((await reloaded.openTabScopeStorage()).getItem('draft'), '保留')
+})
+
 // 默认分区的内容损坏时，其他有效分区仍保留。
 test('默认分区损坏后仍可恢复其他命名空间', async (t) => {
   t.after(() => { delete globalThis.window })
@@ -210,9 +237,36 @@ test('缺少 Navigation API 时刷新经同源重定向仍恢复数据', async (
   install(storage, createLocks(), 'reload')
   window.location = new URL('https://example.test/edit-v2')
   window.history = { length: 2 }
-  window.performance = { getEntriesByType: () => [{ type: 'reload', redirectCount: 1 }] }
+  window.performance.getEntriesByType = () => [{ type: 'reload', redirectCount: 1 }]
   const next = await load()
   assert.equal((await next.openTabScopeStorage()).getItem('draft'), '保留')
+})
+
+// 过长的 URL 仍需要验证来源，既能直接导航，也不能让副本凭空匹配。
+test('缺少 Navigation API 时长地址仍能确认直接导航的来源', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  const longUrl = new URL('https://example.test/search?q=' + 'x'.repeat(800))
+  window.location = longUrl
+  window.history = { length: 1 }
+  const source = await load()
+  const scope = await source.openTabScopeStorage()
+  scope.setItem('draft', '保留')
+  window.dispatchEvent(new Event('pagehide'))
+
+  const copy = createStorage(storage.values)
+  install(storage)
+  window.location = new URL('https://example.test/view')
+  window.document.referrer = longUrl.href
+  window.history = { length: 2 }
+  const next = await load()
+  assert.equal((await next.openTabScopeStorage()).getItem('draft'), '保留')
+
+  install(copy, createLocks(), 'reload')
+  window.location = new URL('https://example.test/view')
+  window.history = { length: 2 }
+  const clone = await load()
+  assert.equal((await clone.openTabScopeStorage()).getItem('draft'), null)
 })
 
 // 所有剩余配额被应用占用时，交接仍应保存，不应在刷新时清理已提交记录。
@@ -366,11 +420,26 @@ test('恢复了旧版直接关闭快照后刷新仍从空作用域开始', async
   t.after(() => { delete globalThis.window })
   const entry = { id: '原页历史条目' }
   const storage = install(createStorage(), createLocks(), 'reload')
+  window.onpageswap = null
   window.navigation = { currentEntry: entry, activation: { navigationType: 'reload', entry, from: entry } }
   storage.setItem(handoffKey, JSON.stringify({ id: 'legacy', entryId: entry.id, url: 'https://example.test/', navigated: false, historyLength: 1 }))
   storage.setItem(recordKey, JSON.stringify({ id: 'legacy', entries: [['note', '原页数据']] }))
   const { openTabScopeStorage } = await load()
   assert.equal((await openTabScopeStorage()).getItem('note'), null)
+})
+
+// 旧版本在缺少 pageswap 时也用 false 标记普通刷新。
+test('缺少 pageswap 的浏览器普通刷新可迁移旧版交接记录', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install(createStorage(), createLocks(), 'reload')
+  const entry = { id: '刷新前后的历史条目' }
+  const url = 'https://example.test/edit'
+  window.location = new URL(url)
+  window.navigation = { currentEntry: entry, activation: { navigationType: 'reload', entry, from: entry } }
+  storage.setItem(handoffKey, JSON.stringify({ id: 'legacy', entryId: entry.id, url, navigated: false, historyLength: 1 }))
+  storage.setItem(recordKey, JSON.stringify({ id: 'legacy', entries: [['note', '刷新前保存']] }))
+  const { openTabScopeStorage } = await load()
+  assert.equal((await openTabScopeStorage()).getItem('note'), '刷新前保存')
 })
 
 // 验证清空命名空间只影响当前分区。

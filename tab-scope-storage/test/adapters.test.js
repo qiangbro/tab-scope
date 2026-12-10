@@ -154,6 +154,42 @@ test('Pinia 恢复浅响应式对象的普通子字段后更新计算属性', ()
   assert.equal(toRaw(restored.layout), toRaw(restored.$state.layout))
 })
 
+test('Pinia 将共享默认对象的嵌套字段恢复为各自保存的值', () => {
+  const storage = memoryStorage()
+  const defaults = { size: 12 }
+  const toolbarDefaults = { visible: true }
+  const useEditor = defineStore('nested-editor', () => {
+    const layout = reactive({
+      left: { panel: defaults, toolbar: toolbarDefaults },
+      right: { panel: defaults, toolbar: toolbarDefaults },
+      edits: 0,
+    })
+    const linked = reactive({ layout, preview: layout })
+    return { layout, linked }
+  })
+
+  const first = openPiniaStore(useEditor, storage)
+  first.layout.left.panel = { size: 14 }
+  first.layout.right.panel = { size: 18 }
+  first.layout.left.toolbar = { visible: false }
+  first.layout.right.toolbar = null
+  const restored = openPiniaStore(useEditor, storage)
+  assert.equal(restored.layout.left.panel.size, 14)
+  assert.equal(restored.layout.right.panel.size, 18)
+  assert.equal(defaults.size, 12)
+  assert.deepEqual(restored.layout.left.toolbar, { visible: false })
+  assert.equal(restored.layout.right.toolbar, null)
+  assert.equal(toolbarDefaults.visible, true)
+  assert.equal(restored.layout, restored.$state.layout)
+  assert.equal(restored.linked.layout, restored.linked.preview)
+
+  restored.layout.edits++
+  const reopened = openPiniaStore(useEditor, storage)
+  assert.equal(reopened.layout.left.panel.size, 14)
+  assert.equal(reopened.layout.right.panel.size, 18)
+  assert.equal(reopened.layout.edits, 1)
+})
+
 test('Pinia 恢复类实例后保留原型并持久化后续变更', () => {
   const storage = memoryStorage()
   class Preferences {
@@ -180,6 +216,33 @@ test('Pinia 恢复类实例后保留原型并持久化后续变更', () => {
   assert.equal(fallback.prefs, fallback.$state.prefs)
   assert.equal(fallback.prefs.zoom, 1)
 })
+
+for (const [field, value] of [['scope', 'editor'], ['onChange', undefined]]) {
+  test(`Pinia 恢复带只读字段 ${field} 的类实例后继续持久化`, () => {
+    const storage = memoryStorage()
+    class Preferences {
+      zoom = 1
+
+      constructor() {
+        Object.defineProperty(this, field, { value, enumerable: true })
+      }
+    }
+
+    const usePreferences = defineStore('immutable-preferences', () => ({
+      prefs: reactive(new Preferences()),
+    }))
+    openPiniaStore(usePreferences, storage).prefs.zoom = 2
+    const restored = openPiniaStore(usePreferences, storage)
+    assert.ok(restored.prefs instanceof Preferences)
+    assert.equal(restored.prefs, restored.$state.prefs)
+    assert.equal(restored.prefs.zoom, 2)
+    assert.ok(Object.hasOwn(restored.prefs, field))
+    assert.equal(restored.prefs[field], value)
+
+    restored.prefs.zoom = 3
+    assert.equal(openPiniaStore(usePreferences, storage).prefs.zoom, 3)
+  })
+}
 
 // 验证 Zustand 新实例能恢复持久化状态，且清空后回到初始状态。
 test('Zustand 的 persist 恢复状态并支持清除', () => {

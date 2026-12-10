@@ -103,6 +103,7 @@ async function startServer(t) {
     [showcasePath, html],
     [`${showcasePath}index.html`, html],
     ['/frame-test.html', '<title>Tab Scope iframe 测试</title>'],
+    ['/history-test.html', '<title>Tab Scope 历史记录测试</title>'],
     [libraryPath, library],
   ]))
   return origin + showcasePath
@@ -389,6 +390,25 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   assert.equal((await readValues(original)).tabScope, second)
   await intermediateCopy.close()
 
+  await t.test('副本先后退再前进后首次打开也从空作用域开始', async () => {
+    const source = await browser.newPage()
+    await source.goto(new URL('/frame-test.html', url).href)
+    await source.evaluate(async (moduleUrl) => {
+      const { openTabScopeStorage } = await import(moduleUrl)
+      const scope = await openTabScopeStorage({ namespace: 'game' })
+      scope.setItem('note', '原标签页草稿')
+    }, libraryPath)
+    await source.goto(new URL('/history-test.html', url).href)
+    const copy = await duplicateTab(browser, driver, source)
+    await copy.waitForSelector('title')
+    await copy.goBack()
+    await copy.goForward()
+    assert.equal(await readFrameNote(copy), null)
+    await source.goBack()
+    assert.equal(await readFrameNote(source), '原标签页草稿')
+    await Promise.all([source.close(), copy.close()])
+  })
+
   // 跨源中间页的后退没有 NavigationActivation.from，仍不能当成关闭后恢复。
   await original.goto(new URL('/frame-test.html', otherUrl).href)
   const crossOriginCopy = await duplicateTab(browser, driver, original)
@@ -412,6 +432,40 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
     } finally {
       await session.detach()
     }
+    await clickButton(lastCopy, 'read')
+    assert.equal((await readValues(lastCopy)).indexedDB, null)
+    await writeSample(lastCopy, second)
+    assert.equal((await readValues(lastCopy)).indexedDB, second)
+  })
+
+  await t.test('IndexedDB 打开超时后仍可操作，且不会补写超时样本', async () => {
+    // 保留一个数据库连接，让删除请求停在 blocked 状态。
+    const blocked = await lastCopy.evaluateHandle(async (name) => {
+      const connection = await new Promise((resolve, reject) => {
+        const request = indexedDB.open(name, 1)
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+      const deletion = indexedDB.deleteDatabase(name)
+      const deleted = new Promise((resolve) => { deletion.onsuccess = () => resolve() })
+      await new Promise((resolve) => { deletion.onblocked = () => resolve() })
+      return { connection, deleted }
+    }, 'tab-scope-storage-showcase')
+
+    try {
+      await lastCopy.locator('#sample').fill('超时样本')
+      await lastCopy.locator('#save').click()
+      await lastCopy.waitForSelector('#save:enabled', { timeout: 3000 })
+      assert.equal(await lastCopy.$eval('output[data-storage="indexedDB"]', (row) => row.dataset.state), 'error')
+      assert.equal(await lastCopy.$eval('output[data-storage="local"]', (row) => row.textContent), '超时样本')
+    } finally {
+      await blocked.evaluate(({ connection, deleted }) => {
+        connection.close()
+        return deleted
+      })
+      await blocked.dispose()
+    }
+
     await clickButton(lastCopy, 'read')
     assert.equal((await readValues(lastCopy)).indexedDB, null)
     await writeSample(lastCopy, second)

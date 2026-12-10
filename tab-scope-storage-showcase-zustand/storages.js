@@ -8,6 +8,7 @@ const key = `${namespace}.sample`
 const urlPrefix = `#${key}=`
 const windowPrefix = `${namespace}:`
 const cacheKey = `/__${namespace}/sample`
+const databaseOpenTimeout = 1000
 
 let memory = null
 let database
@@ -52,7 +53,7 @@ function cookie(name, maxAge = '') {
   }
 }
 
-/** 打开 IndexedDB 并复用该页面的数据库连接。 */
+/** 打开并复用 IndexedDB 连接，最多等待一秒，避免阻塞其他存储操作。 */
 function openDatabase() {
   if (database) return database
 
@@ -61,13 +62,28 @@ function openDatabase() {
     if (database === opening) database = undefined
   }
 
+  const request = indexedDB.open(namespace, 1)
+  let timedOut = false
+  let timeout
   const opening = new Promise((resolve, reject) => {
-    const request = indexedDB.open(namespace, 1)
-    /** 首次创建数据库时建立 samples 对象存储。 */
-    request.onupgradeneeded = () => request.result.createObjectStore('samples')
+    // 超时后仍复用已失败的 Promise，直到浏览器请求结束，避免排入更多请求。
+    timeout = setTimeout(() => {
+      timedOut = true
+      reject(new Error('打开 IndexedDB 超时，请稍后重试。'))
+    }, databaseOpenTimeout)
+    /** 首次创建 samples 对象存储，超时则中止升级。 */
+    request.onupgradeneeded = () => {
+      if (timedOut) request.transaction.abort()
+      else request.result.createObjectStore('samples')
+    }
     /** 取出已打开的数据库，并注册关闭和版本变更处理。 */
     request.onsuccess = () => {
       const connection = request.result
+      if (timedOut) {
+        connection.close()
+        invalidate()
+        return
+      }
       connection.onclose = invalidate
       /** 版本变更时关闭旧连接，让下次操作重新打开数据库。 */
       connection.onversionchange = () => {
@@ -77,11 +93,11 @@ function openDatabase() {
       resolve(connection)
     }
     /** 将打开数据库的错误传给调用方。 */
-    request.onerror = () => reject(request.error)
-  }).catch((error) => {
-    invalidate()
-    throw error
-  })
+    request.onerror = () => {
+      invalidate()
+      reject(request.error)
+    }
+  }).finally(() => clearTimeout(timeout))
   database = opening
   return opening
 }
