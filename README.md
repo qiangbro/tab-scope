@@ -1,10 +1,12 @@
 # Tab Scope
 
-**刷新后接着用，每个标签页各自保留状态。** Tab Scope 为 Web 应用保存当前标签页的状态，适合表单草稿、操作进度和联机会话。
+`tab-scope-storage` 为每个浏览器标签页提供独立存储，
+用 `sessionStorage` 保存数据，用 Web Locks 为每个作用域加独占锁，确保同一份存储在同一时间只由一个标签页使用。
+标签复制时只要原页保持打开，副本就从空状态开始。
 
-浏览器复制标签页时可能一并复制 `sessionStorage`。Tab Scope 用 Web Locks 为每个作用域加独占锁，原页仍持有锁时，副本就从空状态开始。例如，在多人联机游戏里，刷新可以沿用原页的昵称、角色和席位记录，复制出来的标签页可以用另一个身份加入同一房间。
+例如，在多人联机小游戏里，页面刷新可以沿用原页的昵称、角色和webRTC席位信息，复制出来的标签页可以用另一个身份加入同一房间（而不至于把昵称、角色和webRTC席位信息都克隆一份）。
 
-仓库包含 [`tab-scope-storage`](./tab-scope-storage) 库、Pinia 和 Zustand 适配器，以及三个可以亲手对比刷新、复制和恢复行为的演示。
+仓库包含 [`tab-scope-storage`](./tab-scope-storage) 库、Pinia 和 Zustand 适配器，一个quick-start，以及三个可以亲手对比刷新、复制和恢复行为的演示。
 
 ## Chrome 对比结果
 
