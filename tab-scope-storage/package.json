@@ -1,6 +1,6 @@
 {
   "name": "tab-scope-storage",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Tab-scoped storage backed by sessionStorage and coordinated with the Web Locks API.",
   "keywords": [
     "web-locks",
