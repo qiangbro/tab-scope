@@ -1,6 +1,10 @@
 # Tab Scope
 
-基于 Web Locks 的标签页作用域存储。正常刷新保留数据，复制标签页时从空作用域开始。Chrome 恢复已关闭的标签页时，如果浏览器无法确认原标签页身份，Tab Scope 会从空作用域开始。仓库包含 [`tab-scope-storage`](./tab-scope-storage) 库（含 Pinia 和 Zustand 适配器）与三个交互式对比演示。
+**刷新后接着用，每个标签页各自保留状态。** Tab Scope 为 Web 应用保存当前标签页的状态，适合表单草稿、操作进度和联机会话。
+
+浏览器复制标签页时可能一并复制 `sessionStorage`。Tab Scope 用 Web Locks 为每个作用域加独占锁，原页仍持有锁时，副本就从空状态开始。例如，在多人联机游戏里，刷新可以沿用原页的昵称、角色和席位记录，复制出来的标签页可以用另一个身份加入同一房间。
+
+仓库包含 [`tab-scope-storage`](./tab-scope-storage) 库、Pinia 和 Zustand 适配器，以及三个可以亲手对比刷新、复制和恢复行为的演示。
 
 ## Chrome 对比结果
 
@@ -8,7 +12,7 @@
 
 | 存储 | 刷新 | 复制标签页 | 恢复关闭的标签页 | 同源新开 |
 | --- | --- | --- | --- | --- |
-| Tab Scope | 保留 | 空 | 空 | 空 |
+| Tab Scope | 保留 | 通常为空 | 旧锁可用时恢复 | 空 |
 | `sessionStorage` | 保留 | 复制 | 恢复 | 空 |
 | `history.state` | 保留 | 复制 | 恢复 | 空 |
 | URL Hash | 保留 | 随 URL 带入 | 随 URL 恢复 | 空 |
@@ -33,17 +37,9 @@ Windows 上一般用 `python` 代替 `python3`。用 Chrome 打开 [快速上手
 
 ## 核心原理
 
-Tab Scope 用 `sessionStorage` 保存分区数据，并为每个作用域 ID 申请一把同源独占锁。顶层页面和同源 iframe 共享一次认领。新文档只有在确认可以交接并取得旧锁后，才沿用原作用域。
+Tab Scope 用 `sessionStorage` 保存作用域 ID 和分区数据。顶层页面与同源 iframe 共享一次认领。任一文档打开时都会尝试获取旧 ID 的独占锁，成功就沿用数据，锁被占用或没有旧 ID 就创建空作用域。
 
-```js
-if (previousId !== undefined) {
-  // 先消费交接标记，避免等待取锁期间的副本再次使用它。
-  markActive(storage, previousId, scope)
-  if (await claim(locks, previousId, true)) id = previousId
-}
-```
-
-原文档在 `pagehide` 时记录历史条目和离开时间。新文档根据导航来源及开始时间确认交接，再申请旧锁。Chrome 复制未初始化本库的中间页后，副本先后退再前进时，重新开始的导航晚于原有交接，因而从空作用域开始。同一标签页正常刷新仍可读回数据。关闭后直接恢复与其副本可能具有相同的浏览器信号，Tab Scope 在这类情况下会创建空作用域。详见[作用域认领流程](./tab-scope-storage/README.md#核心原理)和[异常情况](./tab-scope-storage/README.md#异常情况)。
+正常复制时，原页继续持锁，副本从空作用域开始。少见的例外是复制后立刻关闭原页，锁恰好在副本尝试取锁前释放，此时副本可以沿用快照。恢复已关闭的标签页以及浏览历史前进和后退也遵循同一规则。多个恢复页的 ID 相同时只有抢到旧锁的页面沿用快照，各自拥有不同 ID 时可以同时恢复。 [作用域认领流程](./tab-scope-storage/README.md#核心原理)
 
 ## Showcase
 

@@ -1,6 +1,6 @@
 const recordKey = 'tab-scope-storage:v1'
-const handoffKey = 'tab-scope-storage:handoff:v1'
-const handoffCapacity = 512
+// 沿用旧键，原地迁移成只保存 ID 的记录。
+const scopeIdKey = 'tab-scope-storage:handoff:v1'
 const contextKey = Symbol.for('tab-scope-storage:v1:context')
 
 /**
@@ -21,23 +21,11 @@ export function openTabScopeStorage(options) {
   // 同源 iframe 和同页的多份模块共享顶层文档的认领结果及数据缓存。
   const context = browser[contextKey] ??= {
     openings: new Map(),
-    handoff: {},
-    handoffOwners: new WeakSet(),
+    scopeOpening: claimScope(browser),
   }
-  const document = globalThis.window.document
-  if (!context.handoffOwners.has(document)) {
-    context.handoffOwners.add(document)
-    // 即使还在等旧锁，离开时也能完成交接。同源 iframe 的监听可相互补位。
-    if (context.handoff) trackHandoff(browser, context.handoff)
-    else context.scopeOpening.then((id) => trackHandoff(browser, {
-      id,
-      active: browser.sessionStorage.getItem(handoffKey),
-    }), () => {})
-  }
-  const scopeOpening = context.scopeOpening ??= claimScope(browser, context.handoff)
   let opening = context.openings.get(namespace)
   if (!opening) {
-    opening = open(browser, scopeOpening, namespace)
+    opening = open(browser, context.scopeOpening, namespace)
     context.openings.set(namespace, opening)
   }
   return opening
@@ -74,181 +62,39 @@ function getHostWindow() {
 }
 
 /**
- * 尝试认领旧作用域，取锁失败时生成新的 ID 并写入空的默认记录。
- * 从交接标记读取作用域 ID，默认分区只在迁移早期格式时用于查找 ID。
+ * 按保存的 ID 尝试取锁，锁仍被占用时以新 ID 开始。
  * @param {Window} browser 当前标签页的顶层窗口。
- * @param {{ id?: string, active?: string }} scope 当前文档负责交接的作用域。
  * @returns {Promise<string>} 当前文档认领到的作用域 ID。
  */
-async function claimScope(browser, scope) {
+async function claimScope(browser) {
   const locks = browser.navigator.locks
   if (!locks) throw new Error('Tab Scope 需要支持 Web Locks 的安全上下文（HTTPS 或 localhost）。')
 
   const storage = browser.sessionStorage
-  const navigation = browser.performance.getEntriesByType('navigation')[0]
-  const marker = storage.getItem(handoffKey)
-  const handoff = readHandoff(marker)
-  let previousId
-  if (handoff && canResume(browser, navigation, handoff)) previousId = handoff.id
-  // 没有交接标记的早期版本仍可在普通刷新时迁移。
-  if (marker === null && navigation?.type === 'reload') previousId = readRecord(storage.getItem(recordKey))?.id
-
-  let id
-  if (previousId !== undefined) {
-    // 先消费交接标记，避免等待取锁期间的副本再次使用它。
-    markActive(storage, previousId, scope)
-    if (await claim(locks, previousId, true)) id = previousId
-  }
-  if (id === undefined) {
+  const savedId = storage.getItem(scopeIdKey)
+  let id = readScopeId(savedId) ?? readRecord(storage.getItem(recordKey))?.id
+  if (!id || !await claim(locks, id)) {
     id = browser.crypto.randomUUID()
     if (!await claim(locks, id)) throw new Error('无法认领新的 Tab Scope。')
-    storage.setItem(recordKey, JSON.stringify({ id, entries: [] }))
-    markActive(storage, id, scope)
   }
 
-  // 启动时顺带清理其他作用域留下的分区，避免 sessionStorage 累积过期记录。
   cleanRecords(storage, id)
+  if (savedId !== id) storage.setItem(scopeIdKey, id)
   return id
 }
 
-/** 在应用写入数据前为交接信息预留空间，满配额升级时复用旧标记的容量。 */
-function markActive(storage, id, scope) {
-  const active = `${id}:0`
-  let marker = active.padEnd(handoffCapacity)
+/** 从旧版记录中只读取 ID，兼容状态后缀和 JSON 两种旧格式。 */
+function readScopeId(raw) {
+  const value = raw?.trimEnd()
+  if (!value) return null
+  if (value.endsWith(':0') || value.endsWith(':1')) return value.slice(0, -2) || null
+  if (!value.startsWith('{')) return value
   try {
-    storage.setItem(handoffKey, marker)
-  } catch (error) {
-    if (error?.name !== 'QuotaExceededError') throw error
-    marker = active.padEnd(storage.getItem(handoffKey)?.length ?? 0)
-    storage.setItem(handoffKey, marker)
-  }
-  scope.id = id
-  scope.active = marker
-}
-
-/** 读取已交接的作用域和离开前的文档信息，兼容旧版的释放标记。 */
-function readHandoff(raw) {
-  const marker = raw?.trimEnd()
-  if (marker?.endsWith(':1')) return { id: marker.slice(0, -2), entryId: null, url: null, urlHash: null, releasedAt: null, navigated: null }
-  if (!marker?.startsWith('{')) return null
-  try {
-    const { id, entryId, url = null, urlHash = null, releasedAt = null, navigated, historyLength } = JSON.parse(marker)
-    if (typeof id === 'string' && (entryId === null || typeof entryId === 'string') &&
-      (url === null || typeof url === 'string') && (urlHash === null ||
-        (typeof urlHash === 'string' && /^[0-9a-f]{16}$/.test(urlHash))) &&
-      (releasedAt === null || Number.isFinite(releasedAt)) && (navigated === null || typeof navigated === 'boolean') &&
-      (historyLength === null || Number.isSafeInteger(historyLength))) {
-      return { id, entryId, url, urlHash, releasedAt, navigated, historyLength }
-    }
+    const { id } = JSON.parse(value)
+    return typeof id === 'string' && id ? id : null
   } catch {
-    // 损坏的交接标记按无法确认处理。
+    return null
   }
-  return null
-}
-
-/** 固定长度记录来源地址，允许用完整的文档来源或刷新地址核对，忽略片段。 */
-function fingerprintUrl(url) {
-  const address = url.split('#', 1)[0]
-  // FNV-1a 64 位散列，避免长地址挤占退出时可用的交接空间。
-  let hash = 0xcbf29ce484222325n
-  for (let index = 0; index < address.length; index++) {
-    hash = BigInt.asUintN(64, (hash ^ BigInt(address.charCodeAt(index))) * 0x100000001b3n)
-  }
-  return hash.toString(16).padStart(16, '0')
-}
-
-/** 检查浏览器报告的地址是否就是留下交接标记的页面。 */
-function matchesSource(handoff, url) {
-  if (!url) return false
-  if (handoff.urlHash !== null) return fingerprintUrl(url) === handoff.urlHash
-  return handoff.url !== null && url.split('#', 1)[0] === handoff.url.split('#', 1)[0]
-}
-
-/** 根据浏览器提供的导航信号，判断当前文档能否接收这次交接。 */
-function canResume(browser, navigation, handoff) {
-  const reload = navigation?.type === 'reload'
-  // 缺少 pageswap 的旧版本也会在普通刷新时保存 false，只允许验证过的刷新迁移。
-  if (handoff.navigated === false && (!reload || 'onpageswap' in browser)) return false
-  // 接收页面的导航必须早于原文档离开。副本事后重走历史时会开始一次更晚的导航。
-  const direct = handoff.releasedAt === null ? reload : browser.performance.timeOrigin < handoff.releasedAt
-  const activation = browser.navigation?.activation
-  if (handoff.entryId && activation) {
-    if (direct && activation.from?.id === handoff.entryId) return true
-    if (activation.entry?.id !== handoff.entryId) return false
-    if (reload) return direct
-    // 往返缓存未命中时，只有存在原历史条目的诊断信息才允许交接。
-    return activation.navigationType === 'traverse' && Boolean(navigation?.notRestoredReasons)
-  }
-  if (!direct) return false
-  const historyLength = browser.history?.length
-  const knownSource = handoff.url !== null || handoff.urlHash !== null
-  if (reload) {
-    if (!knownSource) return handoff.historyLength === undefined
-    return matchesSource(handoff, browser.location?.href) || (navigation.redirectCount > 0 &&
-      Number.isSafeInteger(handoff.historyLength) && historyLength === handoff.historyLength)
-  }
-  if (navigation?.type !== 'navigate' || !(historyLength > 1)) return false
-  const referrer = browser.document.referrer
-  if (matchesSource(handoff, referrer)) return true
-  // 精简来源策略只留下源地址，和缺失来源的情况一样需要用历史长度确认。
-  const originOnly = browser.location && referrer === `${browser.location.origin}/`
-  return (!referrer || originOnly) && Number.isSafeInteger(handoff.historyLength) &&
-    historyLength === handoff.historyLength + 1
-}
-
-/**
- * 在页面离开时标记可交接的作用域，往返缓存中的旧文档回来时重新标记为使用中。
- * @param {Window} browser 当前标签页的顶层窗口。
- * @param {{ id?: string, active?: string, released?: string, navigated?: boolean }} scope 共享的交接状态。
- */
-function trackHandoff(browser, scope) {
-  const supportsPageSwap = 'onpageswap' in browser
-
-  /** 只更新属于当前作用域的标记。浏览器拒绝访问时按未交接处理。 */
-  function changeMarker(previous, next) {
-    if (!previous || !next) return false
-    try {
-      const storage = browser.sessionStorage
-      if (storage.getItem(handoffKey) !== previous) return false
-      storage.setItem(handoffKey, next)
-      return true
-    } catch {
-      // 生命周期事件发生时，浏览器可能已限制存储访问。
-      return false
-    }
-  }
-
-  // pageswap 在跨文档导航时触发，Chrome 直接关闭标签页时只触发 pagehide。
-  browser.addEventListener('pageswap', () => { scope.navigated = true })
-  // 已复制出去的快照保留使用中状态。原页离开时才写入来源和离开方式。
-  browser.addEventListener('pagehide', (event) => {
-    const { id, active } = scope
-    if (active?.trimEnd() !== `${id}:0`) return
-    const leavingByNavigation = scope.navigated === true || event.persisted === true
-    if (supportsPageSwap && !leavingByNavigation) return
-    const releasedAt = browser.performance.timeOrigin + browser.performance.now()
-    const url = browser.location?.href
-    const handoff = {
-      id,
-      entryId: browser.navigation?.currentEntry?.id ?? null,
-      urlHash: url ? fingerprintUrl(url) : null,
-      releasedAt,
-      navigated: leavingByNavigation ? true : null,
-      historyLength: browser.history?.length ?? null,
-    }
-    const encoded = JSON.stringify(handoff)
-    // 旧数据若只留下短标记的空间，保留最小的刷新交接信息。
-    const released = (encoded.length > active.length ? `${id}:1` : encoded).padEnd(active.length)
-    if (changeMarker(active, released)) scope.released = released
-  })
-  // 从往返缓存恢复时，文档重新成为活跃的持锁方。
-  browser.addEventListener('pageshow', (event) => {
-    if (event.persisted) {
-      changeMarker(scope.released, scope.active)
-      scope.released = undefined
-      scope.navigated = false
-    }
-  })
 }
 
 /**
@@ -325,26 +171,18 @@ function readRecord(raw) {
 }
 
 /**
- * 申请作用域对应的独占锁。允许等旧文档释放锁，最多等待 350 毫秒。
+ * 尝试申请作用域对应的独占锁。
  * @param {LockManager} locks 当前页面的 Web Locks 管理器。
  * @param {string} id 准备认领的作用域 ID。
- * @param {boolean} [waitsForRelease=false] 旧文档是否可能尚未释放锁。
- * @returns {Promise<boolean>} 取得锁时为 true。锁不可用或等待超时时为 false。
+ * @returns {Promise<boolean>} 取得锁时为 true，已被占用时为 false。
  */
-function claim(locks, id, waitsForRelease = false) {
-  const options = waitsForRelease ? { signal: AbortSignal.timeout(350) } : { ifAvailable: true }
-  // 启动锁请求，并将认领结果交给初始化流程。
+function claim(locks, id) {
   return new Promise((resolve, reject) => {
-    // 通知调用方是否取锁，并在成功后继续持锁。
-    locks.request(`${recordKey}:${id}`, options, (lock) => {
+    locks.request(`${recordKey}:${id}`, { ifAvailable: true }, (lock) => {
       resolve(lock !== null)
       // 保持 Promise 挂起，锁由浏览器在文档卸载时释放。
       if (lock) return new Promise(() => {})
-    }).catch((error) => {
-      // 将等待超时视为认领失败，其余错误传给调用方。
-      if (waitsForRelease && error === options.signal.reason) resolve(false)
-      else reject(error)
-    })
+    }).catch(reject)
   })
 }
 

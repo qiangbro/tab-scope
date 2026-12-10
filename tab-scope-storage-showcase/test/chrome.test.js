@@ -67,6 +67,7 @@ async function clickButton(page, id) {
 
 /** 填写样本，再点击按钮将样本写入各项存储。 */
 async function writeSample(page, value) {
+  await page.bringToFront()
   await page.locator('#sample').fill(value)
   await clickButton(page, 'save')
 }
@@ -205,7 +206,7 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
     return scope.getItem('note')
   }, libraryPath), '主页面的数据')
 
-  // iframe 先初始化并被移除后，顶层文档仍可接管页面交接。
+  // iframe 先初始化并被移除后，顶层文档仍持有作用域。
   const frameFirst = await browser.newPage()
   await frameFirst.goto(new URL('/frame-test.html', url).href)
   await frameFirst.evaluate(() => document.body.append(document.createElement('iframe')))
@@ -223,9 +224,18 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
     return scope.getItem('note')
   }, libraryPath)
   assert.equal(await readFrameNote(frameFirst), 'iframe 先写入')
+  const frameCopy = await duplicateTab(browser, driver, frameFirst)
+  assert.equal(await readFrameNote(frameCopy), null)
+  await frameCopy.close()
   await frameFirst.reload()
   assert.equal(await readFrameNote(frameFirst), 'iframe 先写入')
   await frameFirst.close()
+
+  const writeFrameNote = (page, note) => page.evaluate(async (source, note) => {
+    const { openTabScopeStorage } = await import(source)
+    const scope = await openTabScopeStorage({ namespace: 'game' })
+    scope.setItem('note', note)
+  }, libraryPath, note)
 
   const first = '原始标签 🍪 &=%'
   const second = '独立数据'
@@ -288,11 +298,11 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   const restored = await (await restoredTarget).page()
   await restored.waitForSelector('body[data-ready]')
   assert.deepEqual(await readValues(restored), {
-    ...empty, ...shared(second), history: second, url: second, session: second,
+    ...empty, ...shared(second), history: second, url: second, tabScope: second, session: second,
   })
   await restored.close()
 
-  await t.test('刚恢复的标签页和初始化前的副本都从空作用域开始', async () => {
+  await t.test('恢复页与初始化前的副本竞争同一份快照', async () => {
     const lazyUrl = new URL('/frame-test.html', url).href
     const lazy = await browser.newPage()
     await lazy.goto(lazyUrl)
@@ -311,9 +321,50 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
     const lazyCopy = await duplicateTab(browser, driver, lazyRestored)
     await lazyCopy.waitForSelector('title')
     assert.equal(await lazyCopy.evaluate(() => sessionStorage.getItem('native-restore-check')), '浏览器保留的样本')
-    assert.equal(await readFrameNote(lazyCopy), null)
-    assert.equal(await readFrameNote(lazyRestored), null)
+    const notes = await Promise.all([readFrameNote(lazyCopy), readFrameNote(lazyRestored)])
+    assert.equal(notes.filter((note) => note === '恢复前的草稿').length, 1)
+    assert.equal(notes.filter((note) => note === null).length, 1)
     await Promise.all([lazyCopy.close(), lazyRestored.close()])
+  })
+
+  await t.test('关闭原页后首次取锁的副本保留数据', async () => {
+    const source = await browser.newPage()
+    await source.goto(new URL('/frame-test.html#duplicate', url).href)
+    await writeFrameNote(source, '复制前的草稿')
+    const copy = await duplicateTab(browser, driver, source, true)
+    try {
+      assert.equal(await readFrameNote(copy), '复制前的草稿')
+    } finally {
+      await copy.close()
+    }
+  })
+
+  await t.test('同时恢复不同作用域的标签页时各自保留数据', async () => {
+    const tabs = ['第一份草稿', '第二份草稿'].map((note, index) => ({
+      note,
+      url: new URL(`/frame-test.html#restore-${index}`, url).href,
+    }))
+    for (const { url: tabUrl, note } of tabs) {
+      const page = await browser.newPage()
+      await page.goto(tabUrl)
+      await writeFrameNote(page, note)
+      await page.close()
+    }
+    const targets = tabs.map(({ url: tabUrl }) => browser.waitForTarget((target) =>
+      target.type() === 'page' && target.url() === tabUrl))
+    await driver.evaluate(async (urls) => {
+      const sessions = await chrome.sessions.getRecentlyClosed()
+      await Promise.all(urls.map((url) => {
+        const closed = sessions.find((session) => session.tab?.url === url)
+        return chrome.sessions.restore(closed.tab.sessionId)
+      }))
+    }, tabs.map((tab) => tab.url))
+    const pages = await Promise.all((await Promise.all(targets)).map((target) => target.page()))
+    try {
+      assert.deepEqual(await Promise.all(pages.map(readFrameNote)), tabs.map((tab) => tab.note))
+    } finally {
+      await Promise.all(pages.map((page) => page.close()))
+    }
   })
 
   await t.test('写满 sessionStorage 后刷新仍保留已保存的数据', async () => {
@@ -378,69 +429,62 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
 
   await writeSample(original, second)
 
-  // 复制未调用库的中间页后，副本后退不能消耗原标签页的交接。
+  // 从未持锁的中间页回到历史页时，先取得旧锁的副本保留数据。
   await original.goto(new URL('/frame-test.html', url).href)
   const intermediateCopy = await duplicateTab(browser, driver, original)
   await intermediateCopy.waitForSelector('title')
   await intermediateCopy.goBack()
   await intermediateCopy.waitForSelector('body[data-ready]')
-  assert.equal((await readValues(intermediateCopy)).tabScope, null)
+  assert.equal((await readValues(intermediateCopy)).tabScope, second)
   await original.goBack()
   await original.waitForSelector('body[data-ready]')
-  assert.equal((await readValues(original)).tabScope, second)
+  assert.equal((await readValues(original)).tabScope, null)
   await intermediateCopy.close()
 
-  await t.test('副本先后退再前进后首次打开也从空作用域开始', async () => {
+  await t.test('副本先后退再前进时首次取锁仍可沿用旧数据', async () => {
     const source = await browser.newPage()
     await source.goto(new URL('/frame-test.html', url).href)
-    await source.evaluate(async (moduleUrl) => {
-      const { openTabScopeStorage } = await import(moduleUrl)
-      const scope = await openTabScopeStorage({ namespace: 'game' })
-      scope.setItem('note', '原标签页草稿')
-    }, libraryPath)
+    await writeFrameNote(source, '原标签页草稿')
     await source.goto(new URL('/history-test.html', url).href)
     const copy = await duplicateTab(browser, driver, source)
     await copy.waitForSelector('title')
     await copy.goBack()
     await copy.goForward()
-    assert.equal(await readFrameNote(copy), null)
+    assert.equal(await readFrameNote(copy), '原标签页草稿')
     await source.goBack()
-    assert.equal(await readFrameNote(source), '原标签页草稿')
+    assert.equal(await readFrameNote(source), null)
     await Promise.all([source.close(), copy.close()])
   })
 
-  // 跨源中间页的后退没有 NavigationActivation.from，仍不能当成关闭后恢复。
+  // 从跨源中间页返回时，同样由旧锁是否可用决定。
+  await writeSample(original, second)
   await original.goto(new URL('/frame-test.html', otherUrl).href)
   const crossOriginCopy = await duplicateTab(browser, driver, original)
   await crossOriginCopy.waitForSelector('title')
   await crossOriginCopy.goBack()
   await crossOriginCopy.waitForSelector('body[data-ready]')
-  assert.equal((await readValues(crossOriginCopy)).tabScope, null)
+  assert.equal((await readValues(crossOriginCopy)).tabScope, second)
   await original.goBack()
   await original.waitForSelector('body[data-ready]')
-  assert.equal((await readValues(original)).tabScope, second)
+  assert.equal((await readValues(original)).tabScope, null)
   await crossOriginCopy.close()
 
-  const lastCopy = await duplicateTab(browser, driver, original, true)
-  await lastCopy.waitForSelector('body[data-ready]')
-  assert.equal((await readValues(lastCopy)).tabScope, null)
-
   await t.test('清除站点数据后可以重新读写 IndexedDB', async () => {
-    const session = await lastCopy.createCDPSession()
+    const session = await original.createCDPSession()
     try {
       await session.send('Storage.clearDataForOrigin', { origin: new URL(url).origin, storageTypes: 'indexeddb' })
     } finally {
       await session.detach()
     }
-    await clickButton(lastCopy, 'read')
-    assert.equal((await readValues(lastCopy)).indexedDB, null)
-    await writeSample(lastCopy, second)
-    assert.equal((await readValues(lastCopy)).indexedDB, second)
+    await clickButton(original, 'read')
+    assert.equal((await readValues(original)).indexedDB, null)
+    await writeSample(original, second)
+    assert.equal((await readValues(original)).indexedDB, second)
   })
 
   await t.test('IndexedDB 打开超时后仍可操作，且不会补写超时样本', async () => {
     // 保留一个数据库连接，让删除请求停在 blocked 状态。
-    const blocked = await lastCopy.evaluateHandle(async (name) => {
+    const blocked = await original.evaluateHandle(async (name) => {
       const connection = await new Promise((resolve, reject) => {
         const request = indexedDB.open(name, 1)
         request.onsuccess = () => resolve(request.result)
@@ -453,11 +497,11 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
     }, 'tab-scope-storage-showcase')
 
     try {
-      await lastCopy.locator('#sample').fill('超时样本')
-      await lastCopy.locator('#save').click()
-      await lastCopy.waitForSelector('#save:enabled', { timeout: 3000 })
-      assert.equal(await lastCopy.$eval('output[data-storage="indexedDB"]', (row) => row.dataset.state), 'error')
-      assert.equal(await lastCopy.$eval('output[data-storage="local"]', (row) => row.textContent), '超时样本')
+      await original.locator('#sample').fill('超时样本')
+      await original.locator('#save').click()
+      await original.waitForSelector('#save:enabled', { timeout: 3000 })
+      assert.equal(await original.$eval('output[data-storage="indexedDB"]', (row) => row.dataset.state), 'error')
+      assert.equal(await original.$eval('output[data-storage="local"]', (row) => row.textContent), '超时样本')
     } finally {
       await blocked.evaluate(({ connection, deleted }) => {
         connection.close()
@@ -466,10 +510,10 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
       await blocked.dispose()
     }
 
-    await clickButton(lastCopy, 'read')
-    assert.equal((await readValues(lastCopy)).indexedDB, null)
-    await writeSample(lastCopy, second)
-    assert.equal((await readValues(lastCopy)).indexedDB, second)
+    await clickButton(original, 'read')
+    assert.equal((await readValues(original)).indexedDB, null)
+    await writeSample(original, second)
+    assert.equal((await readValues(original)).indexedDB, second)
   })
 
   await browser.close()
