@@ -3,24 +3,12 @@ import { createRoot } from 'react-dom/client'
 import { useStore } from 'zustand'
 import { createStore } from 'zustand/vanilla'
 import { compareStorages } from './storages.js'
+import { storageRows } from '../showcase-shared/storages.js'
 
 // 为表单草稿提供空字符串初始值。
 const draftStore = createStore(() => '')
 
-const rows = [
-  ['tabScope', 'Tab Scope + Zustand', '当前标签页'],
-  ['session', 'sessionStorage', '同源标签页会话'],
-  ['memory', '页面内存', '当前文档'],
-  ['history', 'history.state', '当前历史条目'],
-  ['url', 'URL Hash', '当前链接'],
-  ['window', 'window.name', '当前窗口'],
-  ['local', 'localStorage', '同源'],
-  ['indexedDB', 'IndexedDB', '同源'],
-  ['cache', 'Cache Storage', '同源'],
-  ['opfs', 'OPFS', '同源'],
-  ['sessionCookie', '会话 Cookie', '主机和路径 · 会话内'],
-  ['persistentCookie', '持久 Cookie', '主机和路径 · 30 天'],
-]
+const rows = storageRows('Tab Scope + Zustand')
 
 /** 渲染 Zustand 草稿输入及各存储作用域的对比表。 */
 function App() {

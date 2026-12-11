@@ -1,105 +1,27 @@
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import puppeteer from 'puppeteer-core'
 import { build } from 'vite'
+import {
+  clickButton, duplicateTab, empty, launchChrome, openDriver, openExperiment,
+  readValues, serveFiles, shared, writeSample,
+} from '../../showcase-shared/chrome.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const showcasePath = '/tab-scope-storage-showcase/'
 const libraryPath = '/tab-scope-storage/src/index.js'
-const chromePath = process.env.CHROME_PATH
-  ?? (process.platform === 'linux' ? '/usr/bin/google-chrome' : undefined)
+const sharedStoragePath = '/showcase-shared/storages.js'
 
-/** 读取页面表格中的 12 项存储值，并在有存储报错时让测试失败。 */
-const readValues = async (page) => {
-  // 在浏览器上下文中读取各输出元素的值和状态。
-  // 提取单项存储的标识、状态和显示文本。
-  const results = await page.$$eval('tbody output[data-storage]', (outputs) => outputs.map((output) => [
-    output.dataset.storage,
-    output.dataset.state,
-    output.textContent,
-  ]))
-  // 找出报告错误的存储项。
-  assert.deepEqual(results.filter(([, state]) => state === 'error'), [])
-  // 把显示为空的行转换为 null，方便与期望值比较。
-  return Object.fromEntries(results.map(([storage, state, value]) => [storage, state === 'empty' ? null : value]))
-}
-
-/** 生成一组同源共享存储和 Cookie 的期望值。 */
-const shared = (value = null) => ({
-  local: value,
-  indexedDB: value,
-  cache: value,
-  opfs: value,
-  sessionCookie: value,
-  persistentCookie: value,
-})
-
-const empty = {
-  memory: null,
-  history: null,
-  url: null,
-  window: null,
-  tabScope: null,
-  session: null,
-  ...shared(),
-}
-
-/** 打开实验页面，并等待各存储项初始化完成。 */
-async function openExperiment(context, url) {
-  const page = await context.newPage()
-  await page.goto(url)
-  await page.waitForSelector('body[data-ready]')
-  return page
-}
-
-/** 将目标标签页切到前台，点击按钮并等待操作完成。 */
-async function clickButton(page, id) {
-  await page.bringToFront()
-  await page.locator(`#${id}`).click()
-  await page.waitForSelector(`#${id}:enabled`)
-}
-
-/** 填写样本，再点击按钮将样本写入各项存储。 */
-async function writeSample(page, value) {
-  await page.bringToFront()
-  await page.locator('#sample').fill(value)
-  await clickButton(page, 'save')
-}
-
-/** 启动临时 HTTP 服务，提供本次测试使用的页面和脚本。 */
-async function serveFiles(t, files, onRequest) {
-  // 按请求路径返回对应的测试资源。
-  const server = createServer((request, response) => {
-    onRequest?.(request.url)
-    const file = files.get(request.url)
-    if (file === undefined) {
-      response.writeHead(404).end()
-      return
-    }
-    const mime = request.url.endsWith('.js') ? 'text/javascript' : 'text/html'
-    response.setHeader('Content-Type', `${mime}; charset=utf-8`)
-    response.end(file)
-  })
-  server.listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  // 在测试结束时等待临时 HTTP 服务关闭。
-  // 在服务器关闭完成后通知测试框架。
-  t.after(() => new Promise((resolve) => server.close(resolve)))
-  return `http://127.0.0.1:${server.address().port}`
-}
-
-/** 读取原生演示 HTML 和核心模块，作为静态文件启动测试。 */
+/** 读取原生演示 HTML 和依赖模块，作为静态文件启动测试。 */
 async function startServer(t) {
-  const [html, library] = await Promise.all([
+  const [html, library, sharedStorages] = await Promise.all([
     readFile(join(root, 'index.html'), 'utf8'),
     readFile(join(root, '..', libraryPath)),
+    readFile(join(root, '..', sharedStoragePath)),
   ])
   assert.doesNotMatch(html, /<script[^>]+\bsrc=|<link[^>]+\brel="stylesheet"/i)
   const origin = await serveFiles(t, new Map([
@@ -108,41 +30,9 @@ async function startServer(t) {
     ['/frame-test.html', '<title>Tab Scope iframe 测试</title>'],
     ['/history-test.html', '<title>Tab Scope 历史记录测试</title>'],
     [libraryPath, library],
+    [sharedStoragePath, sharedStorages],
   ]))
   return origin + showcasePath
-}
-
-/** 安装用于控制 Chrome 标签页的测试扩展，并打开扩展页面。 */
-async function openDriver(browser, extension) {
-  await mkdir(extension)
-  await writeFile(join(extension, 'manifest.json'), JSON.stringify({
-    manifest_version: 3,
-    name: 'Tab Scope 测试',
-    version: '1.0.0',
-    permissions: ['tabs', 'sessions'],
-  }))
-  await writeFile(join(extension, 'driver.html'), '<title>Tab Scope 测试</title>')
-
-  const { id: extensionId } = await browser.installExtension(extension)
-  const driver = await browser.newPage()
-  await driver.goto(`chrome-extension://${extensionId}/driver.html`)
-  return driver
-}
-
-/** 用 Chrome 的复制标签页功能创建副本。 */
-async function duplicateTab(browser, driver, original, closeSource = false) {
-  const url = original.url()
-  // 在浏览器中定位刚复制的实验标签页。
-  const target = browser.waitForTarget((target) =>
-    target.type() === 'page' && target.url() === url && target !== original.target())
-  // 在扩展页面按 URL 查找原标签页并执行复制。
-  await driver.evaluate(async (sourceUrl, closeSource) => {
-    // 从标签页列表找出用于复制的原页。
-    const tab = (await chrome.tabs.query({})).find((tab) => tab.url === sourceUrl)
-    await chrome.tabs.duplicate(tab.id)
-    if (closeSource) await chrome.tabs.remove(tab.id)
-  }, url, closeSource)
-  return (await target).page()
 }
 
 // 验证 Chrome 不同导航和浏览器上下文下的存储作用域。
@@ -159,13 +49,12 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
       await rm(fixture, { recursive: true, force: true })
     }
   })
-  browser = await puppeteer.launch({
-    ...(chromePath ? { executablePath: chromePath } : { channel: 'chrome' }),
+  browser = await launchChrome({
     pipe: true,
     enableExtensions: true,
     userDataDir: profile,
   })
-  const driver = await openDriver(browser, join(fixture, 'extension'))
+  const driver = await openDriver(browser, join(fixture, 'extension'), ['tabs', 'sessions'])
 
   const original = await openExperiment(browser, url)
   assert.deepEqual(await readValues(original), empty)
@@ -261,6 +150,86 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
         return [frames.getItem('note'), host.getItem('note')]
       }, libraryPath)
       assert.deepEqual(values, ['iframe 的数据', '顶层页面的数据'])
+    } finally {
+      await page.close()
+    }
+  })
+
+  await t.test('清空原生 sessionStorage 后原实例可同步保存，刷新仍可读回', async () => {
+    const page = await browser.newPage()
+    try {
+      await page.goto(new URL('/history-test.html', url).href)
+      const result = await page.evaluate(async (source) => {
+        const { openTabScopeStorage } = await import(source)
+        const storage = await openTabScopeStorage()
+        storage.setItem('old-draft', '旧草稿')
+        const idKey = 'tab-scope-storage:scope-id:v1'
+        const id = sessionStorage.getItem(idKey)
+        sessionStorage.clear()
+
+        storage.setItem('draft', '新草稿')
+        const record = JSON.parse(sessionStorage.getItem('tab-scope-storage:partition:v1:""'))
+        return {
+          sameId: sessionStorage.getItem(idKey) === id,
+          oldDraft: storage.getItem('old-draft'),
+          entries: record.entries,
+        }
+      }, libraryPath)
+      assert.deepEqual(result, { sameId: true, oldDraft: null, entries: [['draft', '新草稿']] })
+
+      const copy = await duplicateTab(browser, driver, page)
+      try {
+        const copiedDraft = await copy.evaluate(async (source) => {
+          const { openTabScopeStorage } = await import(source)
+          return (await openTabScopeStorage()).getItem('draft')
+        }, libraryPath)
+        assert.equal(copiedDraft, null)
+      } finally {
+        await copy.close()
+      }
+
+      await page.reload()
+      const draft = await page.evaluate(async (source) => {
+        const { openTabScopeStorage } = await import(source)
+        return (await openTabScopeStorage()).getItem('draft')
+      }, libraryPath)
+      assert.equal(draft, '新草稿')
+    } finally {
+      await page.close()
+    }
+  })
+
+  await t.test('清空原生 sessionStorage 后显式调用 clear，刷新时沿用旧 ID', async () => {
+    const page = await browser.newPage()
+    try {
+      await page.goto(new URL('/history-test.html', url).href)
+      const result = await page.evaluate(async (source) => {
+        const { openTabScopeStorage } = await import(source)
+        const storage = await openTabScopeStorage()
+        storage.setItem('draft', '旧草稿')
+        const idKey = 'tab-scope-storage:scope-id:v1'
+        const id = sessionStorage.getItem(idKey)
+        sessionStorage.clear()
+        storage.clear()
+        return { id, savedId: sessionStorage.getItem(idKey), keyCount: sessionStorage.length }
+      }, libraryPath)
+      assert.ok(result.id)
+      assert.deepEqual(result, { id: result.id, savedId: result.id, keyCount: 1 })
+
+      await page.reload()
+      const readScope = () => page.evaluate(async (source) => {
+        const { openTabScopeStorage } = await import(source)
+        const storage = await openTabScopeStorage()
+        return { id: sessionStorage.getItem('tab-scope-storage:scope-id:v1'), length: storage.length }
+      }, libraryPath)
+      assert.deepEqual(await readScope(), { id: result.id, length: 0 })
+
+      await page.evaluate(() => sessionStorage.clear())
+      await page.reload()
+      const fresh = await readScope()
+      assert.ok(fresh.id)
+      assert.notEqual(fresh.id, result.id)
+      assert.equal(fresh.length, 0)
     } finally {
       await page.close()
     }
@@ -592,8 +561,7 @@ test('Chrome 存储作用域对比：复制、刷新、恢复、新开、换源�
   })
 
   await browser.close()
-  const restarted = await puppeteer.launch({
-    ...(chromePath ? { executablePath: chromePath } : { channel: 'chrome' }),
+  const restarted = await launchChrome({
     userDataDir: profile,
   })
   try {

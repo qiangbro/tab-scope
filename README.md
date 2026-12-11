@@ -52,7 +52,7 @@ Tab Scope 用 `sessionStorage` 保存作用域 ID 和分区数据。顶层页面
 - [Pinia Showcase](./tab-scope-storage-showcase-pinia) 用 Vue `v-model` 绑定输入草稿，提交后由 Pinia 插件持久化 Tab Scope 样本。
 - [Zustand Showcase](./tab-scope-storage-showcase-zustand) 用 React 受控输入和 Zustand 的 `useStore` 同步草稿，提交后通过 `persist` 和 Tab Scope 适配器持久化样本。
 
-三个 Showcase 各自包含页面、存储对比代码和 Chrome 测试，并为同源共享存储使用独立的样本键。IndexedDB 打开超过一秒时，相应行会提示超时，其他存储仍可操作。它们都使用仓库内的 `tab-scope-storage` 源码。原生页直接导入源码，Pinia 和 Zustand 通过 `file:../tab-scope-storage` 引用本地库。
+三个 Showcase 各有页面和 Chrome 测试入口，共用浏览器存储对比逻辑，并用独立的样本键隔离同源数据。IndexedDB 打开超过一秒时，相应行会提示超时，其他存储仍可操作。原生页直接导入仓库中的库源码，Pinia 和 Zustand 通过 `file:../tab-scope-storage` 引用本地库。
 
 ## 原生 Showcase
 
