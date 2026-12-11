@@ -3,6 +3,7 @@ export interface TabScopeStorageOptions {
   namespace?: string
 }
 
+/** 原生 sessionStorage 清空后，当前实例仍可同步读写。写入或调用 clear() 会补回原作用域 ID。 */
 export interface TabScopeStorage {
   /** 当前作用域的键数量。 */
   readonly length: number
@@ -14,7 +15,7 @@ export interface TabScopeStorage {
   setItem(key: string, value: string): void
   /** 删除指定键及其值。 */
   removeItem(key: string): void
-  /** 清空当前作用域内的键值，保留作用域 ID。 */
+  /** 清空当前命名空间的键值。作用域 ID 缺失时会补回原 ID。 */
   clear(): void
 }
 

@@ -43,6 +43,8 @@ Tab Scope 用 `sessionStorage` 保存作用域 ID 和分区数据。顶层页面
 
 正常复制时，原页继续持锁，副本从空作用域开始。少见的例外是复制后立刻关闭原页，锁恰好在副本尝试取锁前释放，此时副本可以沿用快照。恢复已关闭的标签页以及浏览历史前进和后退也遵循同一规则。多个恢复页的 ID 相同时只有抢到旧锁的页面沿用快照，各自拥有不同 ID 时可以同时恢复。 [作用域认领流程](./tab-scope-storage/README.md#核心原理)
 
+清空原生 `sessionStorage` 后，同页已有实例从空状态继续使用，下次写入沿用原作用域 ID。 [清空会话存储示例](./tab-scope-storage/README.md#清空原生会话存储)
+
 ## Showcase
 
 - [tab-scope-storage](./tab-scope-storage) 提供标签页存储、TypeScript 类型，以及 Pinia 和 Zustand 适配器。

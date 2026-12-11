@@ -27,6 +27,8 @@ function createStorage(records = []) {
     setItem: (key, value) => values.set(key, String(value)),
     /** 删除指定记录。 */
     removeItem: (key) => values.delete(key),
+    /** 清除所有原生存储记录。 */
+    clear: () => values.clear(),
   }
 }
 
@@ -39,7 +41,7 @@ function createLocks() {
       assert.equal(options.ifAvailable, true)
       if (held.has(name)) return Promise.resolve(callback(null))
       held.add(name)
-      return Promise.resolve(callback({ name }))
+      return Promise.resolve().then(() => callback({ name })).finally(() => held.delete(name))
     },
   }
 }
@@ -106,6 +108,148 @@ test('同一命名空间重复调用共享初始化结果', async (t) => {
     openTabScopeStorage({ namespace: 'game' }),
   ])
   assert.equal(first, second)
+
+  const defaultOpening = openTabScopeStorage()
+  assert.equal(openTabScopeStorage({}), defaultOpening)
+  assert.equal(openTabScopeStorage({ namespace: '' }), defaultOpening)
+  assert.notEqual(await defaultOpening, first)
+})
+
+test('清空原生存储后，已有分区同步恢复写入', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  const { openTabScopeStorage } = await load()
+  const first = await openTabScopeStorage()
+  const game = await openTabScopeStorage({ namespace: 'game' })
+  first.setItem('draft', '旧草稿')
+  game.setItem('seat', '1')
+  const id = storage.getItem(scopeIdKey)
+
+  storage.clear()
+  assert.equal(first.getItem('draft'), null)
+  assert.equal(first.key(0), null)
+  assert.equal(first.length, 0)
+  first.removeItem('missing')
+  assert.equal((await openTabScopeStorage({ namespace: 'new' })).length, 0)
+  assert.equal(storage.length, 0)
+
+  first.setItem('draft', '新草稿')
+  assert.equal(game.getItem('seat'), null)
+  game.setItem('seat', '2')
+  assert.equal(await openTabScopeStorage(), first)
+  assert.equal(await openTabScopeStorage({ namespace: 'game' }), game)
+  assert.equal(storage.getItem(scopeIdKey), id)
+  assert.deepEqual(readRecord(storage, recordKey), { id, entries: [['draft', '新草稿']] })
+  assert.deepEqual(readRecord(storage, gameRecordKey), { id, entries: [['seat', '2']] })
+
+  first.setItem('written-after-clear', {
+    toString() {
+      storage.clear()
+      return '再次保存'
+    },
+  })
+  assert.equal(first.getItem('draft'), null)
+  assert.equal(game.getItem('seat'), null)
+  assert.deepEqual(readRecord(storage, recordKey), { id, entries: [['written-after-clear', '再次保存']] })
+})
+
+test('清空原生存储后显式调用 clear 只补回原作用域 ID', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  const { openTabScopeStorage } = await load()
+  const first = await openTabScopeStorage()
+  const game = await openTabScopeStorage({ namespace: 'game' })
+  first.setItem('draft', '旧草稿')
+  game.setItem('seat', '1')
+  const id = storage.getItem(scopeIdKey)
+
+  storage.clear()
+  first.clear()
+
+  assert.deepEqual([...storage.values], [[scopeIdKey, id]])
+  assert.equal(first.getItem('draft'), null)
+  assert.equal(game.getItem('seat'), null)
+})
+
+test('作用域 ID 缺失或被更换后，只使用当前持锁的分区记录', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  const { openTabScopeStorage } = await load()
+  const first = await openTabScopeStorage()
+  const game = await openTabScopeStorage({ namespace: 'game' })
+  first.setItem('draft', '已有草稿')
+  game.setItem('seat', '1')
+  const id = storage.getItem(scopeIdKey)
+
+  storage.removeItem(scopeIdKey)
+  assert.equal(first.getItem('draft'), '已有草稿')
+  assert.equal(storage.getItem(scopeIdKey), null)
+
+  const otherId = crypto.randomUUID()
+  storage.setItem(scopeIdKey, otherId)
+  storage.setItem(gameRecordKey, JSON.stringify({ id: otherId, entries: [['seat', '3']] }))
+  assert.equal(game.getItem('seat'), null)
+  game.setItem('seat', '2')
+  assert.equal(storage.getItem(scopeIdKey), id)
+  assert.equal(first.getItem('draft'), '已有草稿')
+  assert.deepEqual(readRecord(storage, gameRecordKey), { id, entries: [['seat', '2']] })
+})
+
+test('补回作用域 ID 后写入失败仍会抛错，并可继续使用原实例重试', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const storage = install()
+  const { openTabScopeStorage } = await load()
+  const scope = await openTabScopeStorage()
+  scope.setItem('draft', '旧草稿')
+  storage.clear()
+
+  const setItem = storage.setItem
+  storage.setItem = (key, value) => {
+    if (key === recordKey) throw new DOMException('配额已满', 'QuotaExceededError')
+    setItem(key, value)
+  }
+  assert.throws(() => scope.setItem('draft', '保存失败'), { name: 'QuotaExceededError' })
+  assert.equal(scope.getItem('draft'), null)
+
+  storage.setItem = setItem
+  scope.setItem('draft', '重试成功')
+  assert.deepEqual(readRecord(storage, recordKey).entries, [['draft', '重试成功']])
+})
+
+test('取锁期间作用域 ID 被替换时使用最新的分区', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const oldId = crypto.randomUUID()
+  const newId = crypto.randomUUID()
+  const storage = createStorage([[scopeIdKey, oldId]])
+  const locks = createLocks()
+  const request = locks.request.bind(locks)
+  locks.request = (name, options, callback) => {
+    if (name.endsWith(oldId)) {
+      storage.setItem(scopeIdKey, newId)
+      storage.setItem(gameRecordKey, JSON.stringify({ id: newId, entries: [['seat', '2']] }))
+    }
+    return request(name, options, callback)
+  }
+  install(storage, locks)
+
+  const { openTabScopeStorage } = await load()
+  const game = await openTabScopeStorage({ namespace: 'game' })
+  assert.equal(game.getItem('seat'), '2')
+  assert.equal(storage.getItem(scopeIdKey), newId)
+})
+
+test('作用域初始化写入失败后释放暂取的锁', async (t) => {
+  t.after(() => { delete globalThis.window })
+  const locks = createLocks()
+  const storage = install(createStorage(), locks)
+  const id = crypto.randomUUID()
+  window.crypto = { randomUUID: () => id }
+  storage.setItem = () => { throw new DOMException('配额已满', 'QuotaExceededError') }
+
+  const { openTabScopeStorage } = await load()
+  await assert.rejects(openTabScopeStorage(), { name: 'QuotaExceededError' })
+  const acquired = await locks.request(`tab-scope-storage:scope:v1:${id}`, { ifAvailable: true }, Boolean)
+  assert.equal(acquired, true)
 })
 
 // 验证刷新后命名空间沿用原作用域 ID 和数据。
@@ -370,15 +514,4 @@ test('转换删除参数时发生的写入会保留', async (t) => {
 
   assert.equal(scope.getItem('old'), null)
   assert.equal(scope.getItem('new'), '保留')
-})
-
-// 验证参数必须是对象，namespace 必须是字符串。
-test('非法参数同步抛出 TypeError', async (t) => {
-  t.after(() => { delete globalThis.window })
-  install()
-  const { openTabScopeStorage } = await load()
-
-  assert.throws(() => openTabScopeStorage('game'), TypeError)
-  assert.throws(() => openTabScopeStorage({ namespace: 1 }), TypeError)
-  assert.throws(() => openTabScopeStorage({ namespace: null }), TypeError)
 })

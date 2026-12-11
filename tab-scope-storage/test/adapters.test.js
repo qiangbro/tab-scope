@@ -32,13 +32,7 @@ test('Pinia 立即持久化并在新实例中恢复状态', () => {
   const storage = memoryStorage()
   // 为 Pinia 测试计数器提供初始状态。
   const useCounter = defineStore('counter', { state: () => ({ count: 0 }) })
-  /** 安装 Pinia 持久化插件，并实例化测试计数器。 */
-  function newCounter() {
-    const pinia = createPinia().use(createTabScopePiniaPlugin(storage))
-    createSSRApp({}).use(pinia)
-    return useCounter(pinia)
-  }
-
+  const newCounter = () => openPiniaStore(useCounter, storage)
   const first = newCounter()
   first.count = 4
   assert.equal(newCounter().count, 4)
@@ -57,12 +51,7 @@ test('Pinia 恢复时不会复活已删除的嵌套字段', () => {
     }),
   })
 
-  /** 在独立的 Pinia 实例中打开设置。 */
-  function openSettings() {
-    const pinia = createPinia().use(createTabScopePiniaPlugin(storage))
-    createSSRApp({}).use(pinia)
-    return useSettings(pinia)
-  }
+  const openSettings = () => openPiniaStore(useSettings, storage)
 
   // 删除初始配置里的一个快捷键，并验证新实例读取到保存的状态。
   openSettings().$patch((state) => { delete state.shortcuts.first })
@@ -143,9 +132,7 @@ test('适配器忽略损坏的状态 JSON', () => {
   const piniaBackend = memoryStorage()
   piniaBackend.setItem('pinia:corrupted', '{损坏')
   const useCorrupted = defineStore('corrupted', { state: () => ({ count: 0 }) })
-  const pinia = createPinia().use(createTabScopePiniaPlugin(piniaBackend))
-  createSSRApp({}).use(pinia)
-  assert.equal(useCorrupted(pinia).count, 0)
+  assert.equal(openPiniaStore(useCorrupted, piniaBackend).count, 0)
 
   const zustandBackend = memoryStorage()
   zustandBackend.setItem('zustand:corrupted', '{损坏')
